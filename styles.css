@@ -105,3 +105,9 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--blue);outline-of
 #aviso-rede.on{transform:translate(-50%,0)}
 #aviso-rede.off{background:#92400e}
 @media (prefers-reduced-motion:reduce){#aviso-rede{transition:none}}
+.prod{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;padding:2px 0}
+.prod small{display:block}
+.linha-prod{display:grid;grid-template-columns:minmax(0,1fr) 84px 78px 36px;gap:6px;margin-bottom:6px;align-items:center}
+.linha-prod select,.linha-prod input{padding:8px}
+.nut{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin-top:4px}
+.previa{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
