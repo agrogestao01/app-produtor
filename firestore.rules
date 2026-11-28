@@ -1,0 +1,89 @@
+rules_version = '2';
+
+// Regras de segurança do App do Produtor
+// - Cada produtor só vê os próprios plantios.
+// - O técnico vê os plantios dos produtores que se vincularam a ele pelo código.
+// - Só o técnico monta o plano de adubação; o produtor só marca como feito.
+//   (Produtor sem técnico pode montar o próprio plano.)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function logado() { return request.auth != null; }
+    function eu() { return request.auth.uid; }
+    function perfil(uid) { return get(/databases/$(database)/documents/users/$(uid)).data; }
+
+    // O vínculo com o técnico só vale se o código existir e for daquele técnico.
+    function vinculoValido(d) {
+      return d.get('tecnicoId', null) == null
+        || (d.get('codigoVinculo', null) is string
+            && exists(/databases/$(database)/documents/codigos/$(d.codigoVinculo))
+            && get(/databases/$(database)/documents/codigos/$(d.codigoVinculo)).data.tecnicoId == d.tecnicoId);
+    }
+
+    match /users/{uid} {
+      allow get: if logado() && (uid == eu() || resource.data.get('tecnicoId', null) == eu());
+      allow list: if logado() && resource.data.get('tecnicoId', null) == eu();
+      allow create: if logado() && uid == eu()
+        && request.resource.data.papel in ['produtor', 'tecnico']
+        && vinculoValido(request.resource.data);
+      allow update: if logado() && uid == eu()
+        && request.resource.data.papel == resource.data.papel
+        && vinculoValido(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /codigos/{codigo} {
+      allow get: if logado();
+      allow list: if false;
+      allow create: if logado()
+        && request.resource.data.tecnicoId == eu()
+        && perfil(eu()).papel == 'tecnico';
+      allow update, delete: if false;
+    }
+
+    match /plantios/{pid} {
+      function podeVer(d) { return d.donoId == eu() || d.get('tecnicoId', null) == eu(); }
+      function meuTecnico() { return perfil(eu()).get('tecnicoId', null); }
+
+      allow read: if logado() && podeVer(resource.data);
+
+      allow create: if logado() && (
+        // produtor cadastrando o próprio plantio
+        (request.resource.data.donoId == eu()
+          && request.resource.data.get('tecnicoId', null) == meuTecnico())
+        // técnico cadastrando para um cliente vinculado
+        || (request.resource.data.get('tecnicoId', null) == eu()
+          && perfil(request.resource.data.donoId).get('tecnicoId', null) == eu())
+      );
+
+      allow update: if logado() && podeVer(resource.data)
+        && request.resource.data.donoId == resource.data.donoId
+        && (request.resource.data.get('tecnicoId', null) == resource.data.get('tecnicoId', null)
+            || (resource.data.donoId == eu()
+                && request.resource.data.get('tecnicoId', null) == meuTecnico()));
+
+      allow delete: if logado() && resource.data.donoId == eu();
+
+      function plantio() { return get(/databases/$(database)/documents/plantios/$(pid)).data; }
+      function ehDono() { return plantio().donoId == eu(); }
+      function ehTecnico() { return plantio().get('tecnicoId', null) == eu(); }
+      function semTecnico() { return plantio().get('tecnicoId', null) == null; }
+      function acesso() { return ehDono() || ehTecnico(); }
+
+      match /plano/{id} {
+        allow read: if logado() && acesso();
+        allow create, delete: if logado() && (ehTecnico() || (ehDono() && semTecnico()));
+        allow update: if logado() && (
+          ehTecnico()
+          || (ehDono() && semTecnico())
+          || (ehDono() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['feito', 'feitoEm']))
+        );
+      }
+
+      match /{sub}/{id} {
+        allow read, write: if logado() && sub in ['aplicacoes', 'gastos', 'colheitas'] && acesso();
+      }
+    }
+  }
+}
