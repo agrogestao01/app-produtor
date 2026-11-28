@@ -1,6 +1,6 @@
 {
-  "name": "App do Produtor",
-  "short_name": "Produtor",
+  "name": "Agro Gestão",
+  "short_name": "Agro Gestão",
   "start_url": "./",
   "display": "standalone",
   "background_color": "#f2f5f9",
