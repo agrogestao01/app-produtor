@@ -1,0 +1,876 @@
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
+import {
+  getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
+  signOut, sendPasswordResetEmail, updateProfile
+} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+import {
+  initializeFirestore, persistentLocalCache, persistentMultipleTabManager, getFirestore,
+  doc, getDoc, setDoc, updateDoc, addDoc, deleteDoc, collection, query, where, getDocs,
+  serverTimestamp, writeBatch
+} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { firebaseConfig } from './firebase-config.js';
+import * as C from './calc.js';
+
+const APP_NOME = 'Agro Gestão';
+
+const fb = initializeApp(firebaseConfig);
+const auth = getAuth(fb);
+let db;
+try {
+  // Cache local: o app continua funcionando sem internet e sincroniza depois.
+  db = initializeFirestore(fb, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
+} catch (e) {
+  db = getFirestore(fb);
+}
+
+// ---------- estado ----------
+const S = {
+  carregando: true, user: null, perfil: null,
+  modoLogin: 'entrar', papelNovo: 'produtor', registrando: false,
+  plantios: [], clientes: [], dados: {}, admin: false, todos: [], aba: 'meus',
+  perm: { adubacao: true, aplicacoes: true, financeiro: false }, perms: {},
+  menu: null, editando: null,
+  selId: null, clienteId: null, view: 'inicio',
+};
+
+// ---------- utilidades ----------
+const $app = document.getElementById('app');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const brl = v => (v == null || !isFinite(v)) ? '—' : v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const brlCurto = v => {
+  if (v == null || !isFinite(v)) return '—';
+  return Math.abs(v) >= 10000 ? 'R$ ' + (v / 1000).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' mil' : brl(v);
+};
+const num = (v, d = 0) => (v == null || !isFinite(v)) ? '—' : Number(v).toLocaleString('pt-BR', { maximumFractionDigits: d, minimumFractionDigits: d });
+const fdata = iso => iso ? iso.split('-').reverse().join('/') : '';
+const fdataCurta = iso => iso ? iso.split('-').reverse().slice(0, 2).join('/') : '';
+const hoje = () => C.hojeISO();
+const iniciais = nome => String(nome || '?').trim().split(/\s+/).slice(0, 2).map(p => p[0]).join('').toUpperCase();
+
+let toastT;
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('on');
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2800);
+}
+function erroFirebase(e) {
+  const c = e?.code || '';
+  const m = {
+    'auth/invalid-credential': 'E-mail ou senha incorretos.',
+    'auth/invalid-email': 'E-mail inválido.',
+    'auth/email-already-in-use': 'Já existe uma conta com esse e-mail.',
+    'auth/weak-password': 'A senha precisa ter pelo menos 6 caracteres.',
+    'auth/missing-password': 'Digite a senha.',
+    'auth/too-many-requests': 'Muitas tentativas. Espere um pouco e tente de novo.',
+    'auth/network-request-failed': 'Sem internet. Tente de novo quando tiver sinal.',
+    'permission-denied': 'Sem permissão para isso.',
+  };
+  return m[c] || 'Algo deu errado. Tente de novo.';
+}
+async function seguro(fn, okMsg) {
+  try { await fn(); if (okMsg) toast(okMsg); }
+  catch (e) { console.error(e); toast(erroFirebase(e)); }
+}
+
+// ---------- sem internet ----------
+// As gravações vão primeiro para o celular (cache do Firestore) e sobem quando houver sinal.
+// Não esperamos o servidor responder: a tela atualiza na hora.
+let pendentes = 0;
+function gravar(promessa) {
+  pendentes++; atualizarAviso();
+  promessa
+    .catch(e => { console.error(e); toast(erroFirebase(e)); recarregarSilencioso(); })
+    .finally(() => { pendentes--; atualizarAviso(); });
+}
+async function recarregarSilencioso() {
+  try { await carregarTudo(); render(); } catch (e) { console.error(e); }
+}
+const aviso = document.createElement('div');
+aviso.id = 'aviso-rede'; aviso.setAttribute('role', 'status');
+document.body.appendChild(aviso);
+function atualizarAviso() {
+  const off = !navigator.onLine;
+  const txt = off
+    ? (pendentes ? `Sem internet · ${pendentes} lançamento${pendentes > 1 ? 's' : ''} para enviar` : 'Sem internet · o que você lançar fica salvo no celular')
+    : (pendentes ? `Enviando ${pendentes} lançamento${pendentes > 1 ? 's' : ''}…` : '');
+  aviso.textContent = txt;
+  aviso.className = txt ? (off ? 'on off' : 'on') : '';
+}
+window.addEventListener('online', atualizarAviso);
+window.addEventListener('offline', atualizarAviso);
+atualizarAviso();
+const precisaInternet = () => { if (navigator.onLine) return false; toast('Isso precisa de internet. Tente quando tiver sinal.'); return true; };
+
+if ('serviceWorker' in navigator) {
+  // Guarda o app no celular para abrir mesmo sem sinal.
+  navigator.serviceWorker.register('sw.js').catch(e => console.warn('sw', e));
+}
+
+const ehTecnico = () => S.perfil?.papel === 'tecnico';
+const plantiosVisiveis = () => ehTecnico() ? S.plantios.filter(p => p.donoId === S.clienteId) : S.plantios;
+const P = () => plantiosVisiveis().find(p => p.id === S.selId) || plantiosVisiveis()[0] || null;
+const D = pid => S.dados[pid] || { plano: [], aplicacoes: [], gastos: [], colheitas: [] };
+const PERM_PADRAO = { adubacao: true, aplicacoes: true, financeiro: false };
+// O que o usuário pode ver neste plantio. Técnico depende das permissões dadas pelo administrador.
+const pode = (chave, p = P()) => S.admin || !ehTecnico() || (p && p.donoId === S.user.uid) ? true : !!S.perm[chave];
+const ABA_PERM = { adubacao: 'adubacao', aplicacoes: 'aplicacoes', gastos: 'financeiro', colheita: 'financeiro' };
+const podeMontarPlano = p => !!p && (S.admin || (p.tecnicoId === S.user.uid && pode('adubacao', p)) || (p.donoId === S.user.uid && !p.tecnicoId));
+const clienteAtual = () => S.clientes.find(c => c.id === S.clienteId) || S.todos.find(c => c.id === S.clienteId);
+const tecnicos = () => S.todos.filter(u => u.papel === 'tecnico');
+const nomeUsuario = id => { const u = S.todos.find(x => x.id === id); return u ? (u.nome || u.email) : ''; };
+
+// ---------- dados ----------
+async function carregarDadosPlantio(pid) {
+  const subs = ['plano', 'aplicacoes', 'gastos', 'colheitas'];
+  // Partes sem permissão (ex.: financeiro para técnico) voltam vazias.
+  const res = await Promise.all(subs.map(s => getDocs(collection(db, 'plantios', pid, s)).catch(() => ({ docs: [] }))));
+  const d = {};
+  subs.forEach((s, i) => { d[s] = res[i].docs.map(x => ({ id: x.id, ...x.data() })); });
+  S.dados[pid] = d;
+}
+
+async function carregarTudo() {
+  const uid = S.user.uid;
+  if (S.admin) {
+    const [us, pl] = await Promise.all([getDocs(collection(db, 'users')), getDocs(collection(db, 'plantios'))]);
+    S.todos = us.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
+    S.clientes = S.todos.filter(u => u.tecnicoId === uid);
+    S.plantios = pl.docs.map(x => ({ id: x.id, ...x.data() }));
+    const pm = await getDocs(collection(db, 'permissoes'));
+    S.perms = Object.fromEntries(pm.docs.map(x => [x.id, { ...PERM_PADRAO, ...x.data() }]));
+  } else if (ehTecnico()) {
+    try {
+      const pm = await getDoc(doc(db, 'permissoes', uid));
+      S.perm = { ...PERM_PADRAO, ...(pm.exists() ? pm.data() : {}) };
+    } catch (e) { S.perm = { ...PERM_PADRAO }; }
+    const [cl, pl] = await Promise.all([
+      getDocs(query(collection(db, 'users'), where('tecnicoId', '==', uid))),
+      getDocs(query(collection(db, 'plantios'), where('tecnicoId', '==', uid))),
+    ]);
+    S.clientes = cl.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
+    S.plantios = pl.docs.map(x => ({ id: x.id, ...x.data() }));
+  } else {
+    const pl = await getDocs(query(collection(db, 'plantios'), where('donoId', '==', uid)));
+    S.plantios = pl.docs.map(x => ({ id: x.id, ...x.data() }));
+  }
+  S.plantios.sort((a, b) => (b.data || '').localeCompare(a.data || ''));
+  await Promise.all(S.plantios.map(p => carregarDadosPlantio(p.id)));
+  if (!P()) S.selId = plantiosVisiveis()[0]?.id || null;
+}
+
+async function iniciar(user) {
+  S.user = user;
+  const snap = await getDoc(doc(db, 'users', user.uid));
+  if (snap.exists()) {
+    S.perfil = snap.data();
+  } else {
+    S.perfil = { nome: user.displayName || user.email.split('@')[0], email: user.email, papel: 'produtor', tecnicoId: null, criadoEm: serverTimestamp() };
+    await setDoc(doc(db, 'users', user.uid), S.perfil);
+  }
+  try { S.admin = (await getDoc(doc(db, 'admins', user.uid))).exists(); } catch (e) { S.admin = false; }
+  await carregarTudo();
+  S.view = ehTecnico() ? 'clientes' : 'inicio';
+}
+
+onAuthStateChanged(auth, async user => {
+  if (S.registrando) return;
+  S.carregando = true; render();
+  try {
+    if (user) await iniciar(user);
+    else Object.assign(S, { user: null, perfil: null, plantios: [], clientes: [], dados: {}, selId: null, clienteId: null, papelNovo: 'produtor', modoLogin: 'entrar', admin: false, todos: [], aba: 'meus' });
+  } catch (e) { console.error(e); toast(erroFirebase(e)); }
+  S.carregando = false; render();
+});
+
+// ---------- ícones ----------
+const ic = {
+  inicio: '<path d="M3 11l9-7 9 7v9H3z"/>',
+  adubacao: '<path d="M12 3c4 5 6 8 6 11a6 6 0 0 1-12 0c0-3 2-6 6-11z"/>',
+  aplicacoes: '<path d="M6 3h12v18H6zM9 3v18M12 8h4M12 12h4"/>',
+  gastos: '<path d="M4 6h16v12H4zM4 10h16"/>',
+  colheita: '<path d="M4 9h16l-2 10H6zM8 9V6h8v3"/>',
+  check: '<path d="M5 12l5 5L20 7"/>',
+};
+const svg = (k, w = 2) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ic[k]}</svg>`;
+
+// ---------- telas ----------
+function render() {
+  if (S.carregando) { $app.innerHTML = '<div class="carregando">Carregando…</div>'; return; }
+  if (!S.user) { $app.innerHTML = telaLogin(); return; }
+  if (S.view === 'perfil') { $app.innerHTML = telaPerfil(); return; }
+  if (ehTecnico() && (!S.clienteId || S.view === 'clientes')) { $app.innerHTML = telaClientes(); return; }
+  $app.innerHTML = telaPlantio();
+}
+
+function telaLogin() {
+  const criar = S.modoLogin === 'criar';
+  return `<div class="login">
+    <div><h1>${APP_NOME}</h1><div style="color:var(--mut)">Adubação, aplicações, gastos e colheita da roça.</div></div>
+    <div class="abas" role="tablist">
+      <button data-a="modoLogin" data-v="entrar" class="${criar ? '' : 'ativo'}">Entrar</button>
+      <button data-a="modoLogin" data-v="criar" class="${criar ? 'ativo' : ''}">Criar conta</button>
+    </div>
+    <form class="card" data-f="login" style="display:grid;gap:12px">
+      ${criar ? `
+        <label>Seu nome<input name="nome" autocomplete="name" required></label>
+        <div><div style="font-size:13px;color:var(--mut);margin-bottom:6px">Você é</div>
+          <div class="papeis">
+            <button type="button" class="papel ${S.papelNovo === 'produtor' ? 'ativo' : ''}" data-a="papel" data-v="produtor"><b>Produtor</b><span>Anoto a minha roça</span></button>
+            <button type="button" class="papel ${S.papelNovo === 'tecnico' ? 'ativo' : ''}" data-a="papel" data-v="tecnico"><b>Técnico</b><span>Acompanho clientes</span></button>
+          </div></div>` : ''}
+      <label>E-mail<input name="email" type="email" autocomplete="email" required></label>
+      <label>Senha<input name="senha" type="password" autocomplete="${criar ? 'new-password' : 'current-password'}" minlength="6" required></label>
+      <div class="erro" id="erroLogin"></div>
+      <button class="btn" type="submit">${criar ? 'Criar conta' : 'Entrar'}</button>
+      ${criar ? '' : '<button type="button" class="link" data-a="esqueci">Esqueci a senha</button>'}
+    </form>
+  </div>`;
+}
+
+function topo({ voltar = '', titulo = '', sub = '', chips = true, curto = false } = {}) {
+  const p = P();
+  const lista = plantiosVisiveis();
+  return `<header class="topo ${curto ? 'curto' : ''}">
+    <div class="linha">
+      ${voltar || `<div class="marca">${APP_NOME}</div>`}
+      <button class="avatar" data-a="ir" data-v="perfil" aria-label="Meu perfil">${esc(iniciais(S.perfil.nome))}</button>
+    </div>
+    ${chips ? `<div class="chips">
+      ${lista.map(x => `<button class="chip ${p && x.id === p.id && S.view !== 'plantioNovo' ? 'ativo' : ''}" data-a="sel" data-id="${esc(x.id)}">${esc(x.cultura || 'Plantio')}${x.variedade ? ' · ' + esc(x.variedade) : ''}</button>`).join('')}
+      <button class="chip novo ${S.view === 'plantioNovo' ? 'ativo' : ''}" data-a="novoPlantio">+ Plantio</button>
+    </div>` : ''}
+    ${titulo ? `<div class="titulo">${titulo}</div>` : ''}
+    ${sub ? `<div class="sub">${sub}</div>` : ''}
+  </header>`;
+}
+
+function nav() {
+  const abas = [['inicio', 'Início'], ['adubacao', 'Adubação'], ['aplicacoes', 'Aplicações'], ['gastos', 'Gastos'], ['colheita', 'Colheita']]
+    .filter(([k]) => !ABA_PERM[k] || pode(ABA_PERM[k]));
+  return `<nav class="nav">${abas.map(([k, l]) => `<button class="${S.view === k ? 'ativo' : ''}" data-a="ir" data-v="${k}">${svg(k)}<span>${l}</span></button>`).join('')}</nav>`;
+}
+
+function telaPlantio() {
+  const p = P();
+  const voltar = ehTecnico() ? `<button class="voltar" data-a="clientes">‹ ${esc(clienteAtual()?.nome || 'Clientes')}</button>` : '';
+  if (!p || S.view === 'plantioForm' || S.view === 'plantioNovo') {
+    const editar = !!p && S.view === 'plantioForm';
+    return topo({ voltar, titulo: editar ? 'Editar plantio' : 'Novo plantio', curto: true }) +
+      `<main class="sem-sobe">${formPlantio(editar ? p : null)}</main>`;
+  }
+  if (ABA_PERM[S.view] && !pode(ABA_PERM[S.view])) S.view = 'inicio';
+  const meta = `${num(p.area)} m² · ${num(p.qtd)} pés · ${C.dias(p.data)} dias · semana ${C.semana(p.data)}`;
+  const titulo = `${esc(p.cultura)}${p.variedade ? ' · ' + esc(p.variedade) : ''}`;
+  const corpo = {
+    inicio: viewInicio, adubacao: viewAdubacao, aplicacoes: viewAplicacoes, gastos: viewGastos, colheita: viewColheita,
+  }[S.view] || viewInicio;
+  return topo({ voltar, titulo, sub: meta }) + `<main>${corpo(p)}</main>` + nav();
+}
+
+// ----- início -----
+// Data de um item do plano (itens antigos só tinham a semana do plantio).
+const dataPlano = (x, p) => x.data || C.inicioSemana(p.data, x.semana);
+const aplicFeita = a => a.feito !== false; // lançamentos antigos contam como feitos
+const semanaAtual = () => { const seg = C.segunda(hoje()); return [seg, C.somarDias(seg, 6)]; };
+const tituloDia = iso => `${C.diaSemana(iso)}, ${fdataCurta(iso)}${iso === hoje() ? ' · Hoje' : ''}`;
+
+function pendencias(p) {
+  const d = D(p.id), [, dom] = semanaAtual();
+  return {
+    adubacao: d.plano.filter(x => !x.feito && dataPlano(x, p) <= dom).length,
+    aplicacoes: d.aplicacoes.filter(a => !aplicFeita(a) && (a.data || '') <= dom).length,
+    carencia: d.aplicacoes.filter(a => aplicFeita(a) && C.emCarencia(a)).length,
+  };
+}
+
+function viewInicio(p) {
+  const d = D(p.id);
+  const r = C.resumo(p, d.gastos, d.colheitas);
+  const [seg, dom] = semanaAtual();
+  const daSemana = d.plano.filter(x => { const dt = dataPlano(x, p); return dt >= seg && dt <= dom; });
+  const atrasados = d.plano.filter(x => !x.feito && dataPlano(x, p) < seg);
+  const listaAdub = [...atrasados, ...daSemana].sort((a, b) => dataPlano(a, p).localeCompare(dataPlano(b, p)));
+  const feitos = daSemana.filter(x => x.feito).length;
+  const carencias = d.aplicacoes.filter(a => aplicFeita(a) && C.emCarencia(a));
+  const pendAplic = d.aplicacoes.filter(a => !aplicFeita(a)).sort((a, b) => (a.data || '').localeCompare(b.data || ''));
+  const ultimas = d.aplicacoes.filter(aplicFeita).sort((a, b) => (b.data || '').localeCompare(a.data || '')).slice(0, pendAplic.length ? 1 : 2);
+  const fin = pode('financeiro'), adu = pode('adubacao'), apl = pode('aplicacoes');
+  const vaz = C.vazaoTotalLh(p);
+  return `
+  ${fin ? `<section class="card">
+    <div class="tres">
+      <div><div class="rot">Receita</div><div class="val">${brlCurto(r.receita)}</div></div>
+      <div><div class="rot">Gastos</div><div class="val">${brlCurto(r.custo)}</div></div>
+      <div><div class="rot">Lucro</div><div class="val ${r.lucro >= 0 ? 'verde' : 'vermelho'}">${brlCurto(r.lucro)}</div></div>
+    </div>
+    ${r.pctGasto != null ? `<div class="barra"><span style="width:${r.pctGasto.toFixed(1)}%"></span></div>
+    <div class="legenda"><span>Gastos ${num(r.pctGasto)}%</span><span>${r.lucro >= 0 ? 'Lucro ' + num(100 - r.pctGasto) + '%' : 'Prejuízo'}</span></div>` : ''}
+  </section>` : ''}
+  ${apl && carencias.length ? `<div class="alerta">Em carência: não colher antes de ${fdata(carencias.map(C.liberadoEm).sort().pop())}.</div>` : ''}
+  <section class="card tabela">
+    <div class="card-topo"><h2>${fin ? 'Indicadores' : 'Plantio'}</h2><button class="link" data-a="editarPlantio">Editar plantio</button></div>
+    ${fin ? `<div class="lin"><span>Caixas colhidas</span><span>${num(r.caixas)}</span></div>
+    <div class="lin"><span>Caixas por mil pés</span><span>${num(r.cxMil, 1)}</span></div>
+    <div class="lin"><span>Preço médio da caixa</span><span>${brl(r.precoMedio)}</span></div>
+    <div class="lin"><span>Custo por caixa</span><span>${brl(r.custoCx)}</span></div>
+    <div class="lin"><span>Custo por pé</span><span>${brl(r.custoPe)}</span></div>
+    <div class="lin"><span>Lucro por caixa</span><span>${brl(r.lucroCx)}</span></div>`
+    : `<div class="lin"><span>Data de plantio</span><span>${fdata(p.data)}</span></div>
+    <div class="lin"><span>Espaçamento</span><span>${num(p.espL, 2)} × ${num(p.espP, 2)} m</span></div>
+    <div class="lin"><span>Gotejador</span><span>${num(p.espG, 2)} m · ${num(p.vazao, 1)} L/h</span></div>
+    <div class="lin"><span>Vazão do setor</span><span>${vaz ? num(vaz / 1000, 1) + ' m³/h' : '—'}</span></div>`}
+  </section>
+  ${adu ? `<section class="card">
+    <div class="card-topo"><h2>Adubação da semana</h2><button class="link" data-a="ir" data-v="adubacao">Ver plano</button></div>
+    ${listaAdub.length ? `<div class="rot" style="margin-bottom:4px">${feitos} de ${daSemana.length} feito${atrasados.length ? ` · <span class="vermelho">${atrasados.length} atrasada${atrasados.length > 1 ? 's' : ''}</span>` : ''}</div>${listaAdub.map(x => itemPlano(x, true)).join('')}`
+      : `<div class="vazio">${p.tecnicoId ? 'O técnico não mandou adubação para esta semana.' : 'Nada programado para esta semana.'}</div>`}
+  </section>` : ''}
+  ${apl ? `<section class="card">
+    <div class="card-topo"><h2>Aplicações</h2><button class="link" data-a="ir" data-v="aplicacoes">Ver tudo</button></div>
+    ${pendAplic.length ? `<div class="rot" style="margin-bottom:4px">${pendAplic.length} para fazer</div>` : ''}
+    ${[...pendAplic, ...ultimas].length ? [...pendAplic, ...ultimas].map(a => itemAplicacao(a, true)).join('') : '<div class="vazio">Nenhuma aplicação lançada.</div>'}
+    <button class="btn sec" data-a="ir" data-v="aplicacoes" style="margin-top:8px">+ Lançar aplicação</button>
+  </section>` : ''}`;
+}
+
+// ----- menu ⋯ (editar / deletar) e edição -----
+const opcoes = (col, id) => `<div class="menu-wrap">
+    <button class="mais" data-a="menu" data-id="${esc(id)}" aria-label="Opções" aria-expanded="${S.menu === id}">⋯</button>
+    ${S.menu === id ? `<div class="menu" role="menu">
+      <button role="menuitem" data-a="editar" data-col="${col}" data-id="${esc(id)}">Editar</button>
+      <button role="menuitem" class="vermelho" data-a="apagar" data-col="${col}" data-id="${esc(id)}">Deletar</button>
+    </div>` : ''}
+  </div>`;
+const emEdicao = col => (S.editando && S.editando.col === col && P()) ? D(P().id)[col].find(x => x.id === S.editando.id) || null : null;
+const val = (e, k, padrao = '') => esc(e?.[k] ?? padrao);
+const botoesForm = (e, textoNovo) => `<div class="acoes">
+    ${e ? '<button type="button" class="btn sec" data-a="cancelarEdicao">Cancelar</button>' : ''}
+    <button class="btn" type="submit">${e ? 'Salvar alterações' : textoNovo}</button></div>`;
+const classeForm = e => `card${e ? ' editando' : ''}`;
+
+// ----- adubação -----
+function itemPlano(x, mostrarDia = false) {
+  const p = P();
+  const podeApagar = podeMontarPlano(p);
+  const dia = dataPlano(x, p);
+  const atrasado = !x.feito && dia < hoje();
+  return `<div class="item ${x.feito ? 'feito' : ''}">
+    <button class="check ${x.feito ? 'on' : ''}" data-a="feito" data-id="${esc(x.id)}" aria-label="${x.feito ? 'Desmarcar' : 'Marcar como feito'}">${x.feito ? svg('check', 3) : ''}</button>
+    <div class="txt"><b>${esc(x.produto)}</b>${x.obs ? `<small>${esc(x.obs)}</small>` : ''}
+      ${mostrarDia ? `<small class="${atrasado ? 'vermelho' : ''}">${tituloDia(dia)}${atrasado ? ' · atrasada' : ''}</small>` : ''}
+      ${x.feito && x.feitoEm ? `<small class="verde">Feito em ${fdataCurta(x.feitoEm)}</small>` : ''}</div>
+    <div class="num">${num(x.qtd, 2)} ${esc(x.unidade)}</div>
+    ${podeApagar ? opcoes('plano', x.id) : ''}
+  </div>`;
+}
+
+const PRODUTOS = ['Nitrato de cálcio', 'Nitrato de potássio', 'Sulfato de potássio', 'Sulfato de magnésio', 'MAP purificado', 'MKP', 'Ureia', 'Cloreto de potássio', 'Ácido bórico', 'Sulfato de zinco'];
+
+function cabecalhoDia(iso, itens, feitoDe, p) {
+  const feitos = itens.filter(feitoDe).length;
+  const tudo = feitos === itens.length;
+  const atrasado = !tudo && iso < hoje();
+  return `<div class="card-topo" style="margin-bottom:2px">
+    <h2>${tituloDia(iso)}</h2>
+    <span class="tag ${tudo ? 'ok' : atrasado ? 't-praga' : 't-trato'}">${tudo ? 'Concluído' : atrasado ? 'Atrasado · ' : ''}${tudo ? '' : `${feitos} de ${itens.length} feito`}</span>
+  </div>${p ? `<div class="rot">Semana ${C.semana(p.data, C.parseISO(iso))} do plantio</div>` : ''}`;
+}
+
+function viewAdubacao(p) {
+  const d = D(p.id);
+  const pode = podeMontarPlano(p);
+  const dias = C.porDia(d.plano, x => dataPlano(x, p));
+  const e = emEdicao('plano');
+  const un = e?.unidade || 'kg';
+  return `
+  ${pode ? `<form class="${classeForm(e)}" data-f="plano">
+    <h2 style="margin-bottom:10px">${e ? 'Editar adubação' : 'Mandar adubação'}</h2>
+    <div class="campos">
+      <label>Dia<input name="data" type="date" value="${esc(e ? dataPlano(e, p) : hoje())}" required></label>
+      <label>Unidade<select name="unidade">${['kg', 'g', 'L', 'mL', 'sacos'].map(u => `<option ${u === un ? 'selected' : ''}>${u}</option>`).join('')}</select></label>
+      <label class="cheio">Produto<input name="produto" list="produtos" required placeholder="Ex.: Nitrato de cálcio" value="${val(e, 'produto')}"></label>
+      <label>Quantidade<input name="qtd" type="number" step="any" min="0" required value="${val(e, 'qtd')}"></label>
+      <label>Observação<input name="obs" placeholder="Ex.: dividir em 3" value="${val(e, 'obs')}"></label>
+    </div>
+    <datalist id="produtos">${PRODUTOS.map(x => `<option value="${x}">`).join('')}</datalist>
+    ${botoesForm(e, 'Adicionar ao plano')}
+  </form>` : ''}
+  ${dias.length ? dias.map(([dia, itens]) => `<section class="card">${cabecalhoDia(dia, itens, x => x.feito, p)}${itens.map(x => itemPlano(x)).join('')}</section>`).join('')
+    : `<section class="card"><div class="vazio">${pode ? 'Escolha o dia e adicione os produtos acima.' : 'O técnico ainda não mandou o plano.'}</div></section>`}`;
+}
+
+// ----- aplicações -----
+function itemAplicacao(a, mostrarDia = false) {
+  const lib = C.liberadoEm(a);
+  const feita = aplicFeita(a);
+  const atrasada = !feita && (a.data || '') < hoje();
+  // Lançamentos antigos tinham produto e dose em campos separados.
+  const produtos = a.produtos || [a.produto, a.dose].filter(Boolean).join(' — ');
+  return `<div class="item" style="align-items:flex-start">
+    <button class="check ${feita ? 'on' : ''}" data-a="feitoAplic" data-id="${esc(a.id)}" aria-label="${feita ? 'Desmarcar' : 'Marcar como feita'}">${feita ? svg('check', 3) : ''}</button>
+    <div class="txt">
+      <b>${esc(a.alvo || 'Aplicação')}</b>
+      ${mostrarDia ? `<small class="${atrasada ? 'vermelho' : ''}">${tituloDia(a.data)}${atrasada ? ' · atrasada' : ''}</small>` : ''}
+      ${!feita ? `<small class="${atrasada ? 'vermelho' : ''}" style="font-weight:600">${atrasada ? 'Não foi feita ainda' : 'Para fazer'}</small>` : ''}
+      ${produtos ? `<div style="white-space:pre-line;margin-top:4px">${esc(produtos)}</div>` : ''}
+      ${a.obs ? `<small style="white-space:pre-line;margin-top:4px">${esc(a.obs)}</small>` : ''}
+      ${feita && a.feitoEm && a.feitoEm !== a.data ? `<small class="verde">Feita em ${fdataCurta(a.feitoEm)}</small>` : ''}
+      ${feita && lib ? `<div class="alerta ${C.emCarencia(a) ? '' : 'ok'}">${C.emCarencia(a) ? 'Carência: colher a partir de ' + fdata(lib) : 'Carência cumprida em ' + fdata(lib)}</div>` : ''}
+    </div>
+    ${opcoes('aplicacoes', a.id)}
+  </div>`;
+}
+
+function viewAplicacoes(p) {
+  const dias = C.porDia(D(p.id).aplicacoes, a => a.data);
+  // Técnico ou administrador lançando para o produtor: por padrão é uma aplicação programada.
+  const programar = p.donoId !== S.user.uid;
+  const e = emEdicao('aplicacoes');
+  const produtosE = e ? (e.produtos || [e.produto, e.dose].filter(Boolean).join(' — ')) : '';
+  const feitaMarcada = e ? aplicFeita(e) : !programar;
+  return `
+  <form class="${classeForm(e)}" data-f="aplicacao">
+    <h2 style="margin-bottom:10px">${e ? 'Editar aplicação' : programar ? 'Mandar aplicação' : 'Lançar aplicação'}</h2>
+    <div class="campos">
+      <label>Data<input name="data" type="date" value="${val(e, 'data', hoje())}" required></label>
+      <label>Alvo principal<input name="alvo" placeholder="Ex.: requeima" value="${val(e, 'alvo')}"></label>
+      <label class="cheio">Produtos e doses<textarea name="produtos" rows="4" placeholder="Um produto por linha&#10;Ex.: Fungicida X — 50 mL/20 L&#10;Inseticida Y — 30 mL/20 L">${esc(produtosE)}</textarea></label>
+      <label class="cheio">Observação<textarea name="obs" rows="2" placeholder="Canteiro, clima, quem aplicou, volume de calda…">${val(e, 'obs')}</textarea></label>
+      <label>Carência (dias)<input name="carencia" type="number" min="0" step="1" placeholder="Opcional" value="${val(e, 'carencia')}"></label>
+      <label style="display:flex;align-items:center;gap:8px;color:var(--ink);font-size:14px;align-self:end;min-height:44px"><input type="checkbox" name="feita" ${feitaMarcada ? 'checked' : ''} style="width:22px;height:22px;min-height:22px">Já foi feita</label>
+    </div>
+    ${e ? '' : `<p class="rot" style="margin:8px 0 0">${programar ? 'Deixe desmarcado para o produtor marcar quando fizer.' : 'Desmarque se for uma aplicação para fazer depois.'}</p>`}
+    ${botoesForm(e, 'Salvar')}
+  </form>
+  ${dias.length ? dias.map(([dia, itens]) => `<section class="card">${cabecalhoDia(dia, itens, aplicFeita)}${itens.map(a => itemAplicacao(a)).join('')}</section>`).join('')
+    : '<section class="card"><div class="vazio">Nada lançado ainda.</div></section>'}`;
+}
+
+// ----- gastos -----
+const CATS = ['Mudas', 'Adubo', 'Defensivo', 'Mão de obra', 'Material', 'Frete', 'Caixas', 'Irrigação', 'Outro'];
+function viewGastos(p) {
+  const lista = D(p.id).gastos;
+  const total = lista.reduce((s, g) => s + Number(g.valor || 0), 0);
+  const e = emEdicao('gastos');
+  const cat = e?.cat || CATS[0];
+  return `
+  <form class="${classeForm(e)}" data-f="gasto">
+    <h2 style="margin-bottom:10px">${e ? 'Editar gasto' : 'Lançar gasto'}</h2>
+    <div class="campos">
+      <label>Data<input name="data" type="date" value="${val(e, 'data', hoje())}" required></label>
+      <label>Tipo<select name="cat">${CATS.map(c => `<option ${c === cat ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
+      <label>Descrição<input name="desc" placeholder="Ex.: 2 diárias" value="${val(e, 'desc')}"></label>
+      <label>Valor (R$)<input name="valor" type="number" step="0.01" min="0" required value="${val(e, 'valor')}"></label>
+    </div>
+    ${botoesForm(e, 'Lançar gasto')}
+  </form>
+  ${lista.length ? `<section class="card"><div class="total" style="border:0;margin:0;padding:0"><span>Total de gastos do plantio</span><span>${brl(total)}</span></div></section>
+  ${C.porDia(lista, g => g.data).map(([dia, itens]) => `<section class="card">
+    <div class="card-topo" style="margin-bottom:2px"><h2>${tituloDia(dia)}</h2><span class="num">${brl(itens.reduce((s, g) => s + Number(g.valor || 0), 0))}</span></div>
+    ${itens.map(g => `<div class="item"><div class="txt"><b>${esc(g.desc || g.cat)}</b><small>${esc(g.cat)}</small></div><div class="num">${brl(Number(g.valor))}</div>${opcoes('gastos', g.id)}</div>`).join('')}
+  </section>`).join('')}` : '<section class="card"><div class="vazio">Nenhum gasto lançado.</div></section>'}`;
+}
+
+// ----- colheita -----
+function viewColheita(p) {
+  const lista = D(p.id).colheitas;
+  const r = C.resumo(p, D(p.id).gastos, lista);
+  const e = emEdicao('colheitas');
+  return `
+  <form class="${classeForm(e)}" data-f="colheita">
+    <h2 style="margin-bottom:10px">${e ? 'Editar colheita' : 'Lançar colheita e venda'}</h2>
+    <div class="campos">
+      <label>Data<input name="data" type="date" value="${val(e, 'data', hoje())}" required></label>
+      <label>Caixas<input name="caixas" type="number" step="any" min="0" required value="${val(e, 'caixas')}"></label>
+      <label class="cheio">Preço da caixa (R$)<input name="preco" type="number" step="0.01" min="0" required value="${val(e, 'preco')}"></label>
+    </div>
+    ${botoesForm(e, 'Lançar colheita')}
+  </form>
+  ${lista.length ? `<section class="card"><div class="total" style="border:0;margin:0;padding:0"><span>${num(r.caixas)} caixas · média ${brl(r.precoMedio)}</span><span>${brl(r.receita)}</span></div></section>
+  ${C.porDia(lista, c => c.data).map(([dia, itens]) => `<section class="card">
+    <div class="card-topo" style="margin-bottom:2px"><h2>${tituloDia(dia)}</h2><span class="num">${brl(itens.reduce((s, c) => s + c.caixas * c.preco, 0))}</span></div>
+    ${itens.map(c => `<div class="item"><div class="txt"><b>${num(c.caixas)} caixas</b><small>${brl(Number(c.preco))} a caixa</small></div><div class="num">${brl(c.caixas * c.preco)}</div>${opcoes('colheitas', c.id)}</div>`).join('')}
+  </section>`).join('')}` : '<section class="card"><div class="vazio">Nenhuma colheita lançada.</div></section>'}`;
+}
+
+// ----- plantio -----
+function formPlantio(p) {
+  const v = k => esc(p?.[k] ?? '');
+  const vaz = p ? C.vazaoTotalLh(p) : null;
+  const semCliente = ehTecnico() && !S.clienteId;
+  return `<form class="card" data-f="plantio">
+    ${!p ? `<p style="margin:0 0 12px;color:var(--mut);font-size:14px">${ehTecnico() ? 'Cadastre o plantio do cliente.' : 'Cadastre o seu plantio para começar.'}</p>` : ''}
+    <div class="campos">
+      <label>Cultura<input name="cultura" value="${v('cultura')}" required placeholder="Ex.: Tomate"></label>
+      <label>Variedade<input name="variedade" value="${v('variedade')}" placeholder="Ex.: Italiano"></label>
+      <label>Área (m²)<input name="area" type="number" step="any" min="0" value="${v('area')}"></label>
+      <label>Quantidade de pés<input name="qtd" type="number" step="1" min="0" value="${v('qtd')}" required></label>
+      <label>Espaço entre linhas (m)<input name="espL" type="number" step="any" min="0" value="${v('espL')}"></label>
+      <label>Espaço entre plantas (m)<input name="espP" type="number" step="any" min="0" value="${v('espP')}"></label>
+      <label>Espaço do gotejador (m)<input name="espG" type="number" step="any" min="0" value="${v('espG')}"></label>
+      <label>Vazão do gotejador (L/h)<input name="vazao" type="number" step="any" min="0" value="${v('vazao')}"></label>
+      <label class="cheio">Data de plantio<input name="data" type="date" value="${v('data') || hoje()}" required></label>
+    </div>
+    ${vaz ? `<p class="rot" style="margin:10px 0 0">Vazão aproximada do setor: ${num(vaz / 1000, 1)} m³/h</p>` : ''}
+    <div class="acoes">
+      ${plantiosVisiveis().length ? '<button type="button" class="btn sec" data-a="ir" data-v="inicio">Cancelar</button>' : ''}
+      <button class="btn" type="submit" ${semCliente ? 'disabled' : ''}>Salvar</button>
+    </div>
+    ${p && p.donoId === S.user.uid ? '<button type="button" class="btn perigo" style="margin-top:10px" data-a="apagarPlantio">Apagar plantio</button>' : ''}
+  </form>`;
+}
+
+// ----- técnico: clientes -----
+function cardCliente(c, comTecnico) {
+  const ps = S.plantios.filter(p => p.donoId === c.id);
+  let pend = 0, car = 0;
+  ps.forEach(p => {
+    const pe = pendencias(p);
+    pend += pe.adubacao + pe.aplicacoes;
+    car += pe.carencia;
+  });
+  const abrir = `<button class="cliente" data-a="abrirCliente" data-id="${esc(c.id)}">
+      <div class="linha"><b>${esc(c.nome || c.email)}</b><span class="rot">${ps.length} plantio${ps.length === 1 ? '' : 's'}</span></div>
+      <div class="rot">${ps.map(p => esc(p.cultura) + ' · sem. ' + C.semana(p.data)).join(' — ') || 'Sem plantio cadastrado'}</div>
+      ${pend || car ? `<div class="pills">${pend ? `<span class="tag t-trato">${pend} pendente${pend > 1 ? 's' : ''} até domingo</span>` : ''}${car ? `<span class="tag t-praga">${car} em carência</span>` : ''}</div>` : ''}
+    </button>`;
+  if (!comTecnico) return abrir;
+  return `<div class="card" style="padding:0;overflow:hidden">
+    <div style="border-bottom:1px solid var(--line2)">${abrir.replace('class="cliente"', 'class="cliente" style="border:0;border-radius:0"')}</div>
+    <label style="padding:10px 14px;display:flex;align-items:center;gap:10px">
+      <span style="white-space:nowrap">Técnico</span>
+      <select data-atribuir="${esc(c.id)}">
+        <option value="">Sem técnico</option>
+        ${tecnicos().map(t => `<option value="${esc(t.id)}" ${c.tecnicoId === t.id ? 'selected' : ''}>${esc(t.nome || t.email)}${t.id === S.user.uid ? ' (você)' : ''}</option>`).join('')}
+      </select>
+    </label>
+  </div>`;
+}
+
+function telaClientes() {
+  const todos = S.admin && S.aba === 'todos';
+  const produtores = S.todos.filter(u => u.papel !== 'tecnico');
+  let corpo;
+  if (todos) {
+    const resumoTec = tecnicos().map(t => {
+      const pm = S.perms[t.id] || PERM_PADRAO;
+      const ck = (k, l) => `<label style="display:inline-flex;align-items:center;gap:6px;color:var(--ink);font-size:13px"><input type="checkbox" data-perm="${esc(t.id)}" data-k="${k}" ${pm[k] ? 'checked' : ''} ${t.id === S.user.uid ? 'disabled' : ''} style="width:20px;min-height:20px;height:20px">${l}</label>`;
+      return `<div class="lin" style="flex-wrap:wrap"><span>${esc(t.nome || t.email)}${t.id === S.user.uid ? ' (você)' : ''} · código ${esc(t.codigo || '—')}</span><span>${(n => n + (n === 1 ? ' produtor' : ' produtores'))(produtores.filter(p => p.tecnicoId === t.id).length)}</span>
+        ${t.id === S.user.uid ? '' : `<div style="flex-basis:100%;display:flex;gap:14px;flex-wrap:wrap;padding-top:6px"><span class="rot" style="align-self:center">Pode ver:</span>${ck('adubacao', 'Adubação')}${ck('aplicacoes', 'Aplicações')}${ck('financeiro', 'Financeiro')}</div>`}</div>`;
+    }).join('');
+    const semTec = produtores.filter(p => !p.tecnicoId).length;
+    corpo = `<section class="card tabela"><h2 style="margin-bottom:6px">Técnicos</h2>${resumoTec || '<div class="vazio">Nenhum técnico cadastrado.</div>'}
+        ${semTec ? `<div class="lin"><span>Produtores sem técnico</span><span>${semTec}</span></div>` : ''}</section>
+      ${produtores.length ? produtores.map(c => cardCliente(c, true)).join('') : '<div class="card vazio">Nenhum produtor cadastrado ainda.</div>'}`;
+  } else {
+    corpo = S.clientes.length ? S.clientes.map(c => cardCliente(c, false)).join('')
+      : `<div class="card vazio">Nenhum cliente ainda. Peça para o produtor criar a conta no app e digitar o seu código <b>${esc(S.perfil.codigo || '')}</b> no perfil dele.</div>`;
+  }
+  return `<header class="topo curto">
+      <div class="linha"><div class="marca">${APP_NOME}${S.admin ? ' · Administrador' : ''}</div><button class="avatar" data-a="ir" data-v="perfil" aria-label="Meu perfil">${esc(iniciais(S.perfil.nome))}</button></div>
+      <div class="titulo">${todos ? 'Todos os produtores' : 'Meus clientes'}</div>
+      <div class="sub">Seu código para vincular clientes: <b style="color:#fff;letter-spacing:2px">${esc(S.perfil.codigo || '—')}</b></div>
+      ${S.admin ? `<div class="chips"><button class="chip ${todos ? '' : 'ativo'}" data-a="aba" data-v="meus">Meus clientes</button><button class="chip ${todos ? 'ativo' : ''}" data-a="aba" data-v="todos">Todos (${produtores.length})</button></div>` : ''}
+    </header>
+    <main class="sem-sobe" style="padding-bottom:30px">
+      ${corpo}
+      <button class="btn sec" data-a="recarregar">Atualizar lista</button>
+    </main>`;
+}
+
+// ----- perfil -----
+function telaPerfil() {
+  const pr = S.perfil;
+  const voltar = `<button class="voltar" data-a="ir" data-v="${ehTecnico() ? 'clientes' : 'inicio'}">‹ Voltar</button>`;
+  return `<header class="topo curto"><div class="linha">${voltar}</div><div class="titulo">${esc(pr.nome)}</div><div class="sub">${esc(pr.email)} · ${ehTecnico() ? 'Técnico' : 'Produtor'}</div></header>
+  <main class="sem-sobe" style="padding-bottom:30px">
+    ${ehTecnico() ? `<section class="card"><h2>Seu código</h2><div class="codigo">${esc(pr.codigo || '—')}</div>
+      <p class="rot" style="margin:0">Passe esse código para o produtor. Ele digita no perfil dele e você passa a ver os plantios dele e mandar a adubação.</p></section>`
+    : `<section class="card"><h2>Técnico</h2>
+      ${pr.tecnicoId ? `<p style="font-size:14px">Você está vinculado a um técnico (código <b>${esc(pr.codigoVinculo)}</b>). Ele vê os seus plantios e manda o plano de adubação.</p>
+        <button class="btn perigo" data-a="desvincular">Desvincular técnico</button>`
+      : `<form data-f="vincular" style="display:grid;gap:10px;margin-top:8px">
+        <label>Código do técnico<input name="codigo" maxlength="6" autocapitalize="characters" required placeholder="Ex.: K7M2QX" style="text-transform:uppercase;letter-spacing:2px"></label>
+        <button class="btn" type="submit">Vincular</button>
+        <p class="rot" style="margin:0">Ao vincular, o técnico passa a ver os seus plantios, gastos e colheitas. Você pode desvincular quando quiser.</p>
+      </form>`}
+    </section>`}
+    <form class="card" data-f="nome" style="display:grid;gap:10px"><h2>Seu nome</h2><input name="nome" value="${esc(pr.nome)}" required><button class="btn sec" type="submit">Salvar nome</button></form>
+    <button class="btn perigo" data-a="sair">Sair da conta</button>
+  </main>`;
+}
+
+// ---------- ações ----------
+const dadosForm = f => Object.fromEntries(new FormData(f).entries());
+const numero = v => (v === '' || v == null ? null : Number(v));
+
+async function salvarSub(col, dados) {
+  const p = P();
+  const ref = doc(collection(db, 'plantios', p.id, col));
+  gravar(setDoc(ref, { ...dados, criadoPor: S.user.uid, criadoEm: serverTimestamp() }));
+  if (!S.dados[p.id]) S.dados[p.id] = { plano: [], aplicacoes: [], gastos: [], colheitas: [] };
+  S.dados[p.id][col].push({ id: ref.id, ...dados });
+}
+
+// Salva um lançamento novo ou as alterações do que está sendo editado.
+async function salvarLancamento(col, dados) {
+  const p = P();
+  const e = emEdicao(col);
+  if (e) {
+    gravar(updateDoc(doc(db, 'plantios', p.id, col, e.id), dados));
+    Object.assign(e, dados);
+    S.editando = null;
+    return 'Alterações salvas';
+  }
+  await salvarSub(col, dados);
+  return null;
+}
+
+const formularios = {
+  async login(f) {
+    const v = dadosForm(f);
+    const err = document.getElementById('erroLogin');
+    const btn = f.querySelector('button[type=submit]');
+    btn.disabled = true; err.textContent = '';
+    try {
+      if (S.modoLogin === 'entrar') {
+        await signInWithEmailAndPassword(auth, v.email.trim(), v.senha);
+      } else {
+        S.registrando = true;
+        const cred = await createUserWithEmailAndPassword(auth, v.email.trim(), v.senha);
+        const uid = cred.user.uid;
+        await updateProfile(cred.user, { displayName: v.nome.trim() });
+        const perfil = { nome: v.nome.trim(), email: v.email.trim(), papel: S.papelNovo, tecnicoId: null, criadoEm: serverTimestamp() };
+        await setDoc(doc(db, 'users', uid), perfil);
+        if (S.papelNovo === 'tecnico') {
+          let codigo;
+          for (let i = 0; i < 8; i++) {
+            const c = C.gerarCodigo();
+            if (!(await getDoc(doc(db, 'codigos', c))).exists()) { codigo = c; break; }
+          }
+          await setDoc(doc(db, 'codigos', codigo), { tecnicoId: uid, criadoEm: serverTimestamp() });
+          await updateDoc(doc(db, 'users', uid), { codigo });
+        }
+        S.registrando = false;
+        S.carregando = true; render();
+        await iniciar(cred.user);
+        S.carregando = false; render();
+      }
+    } catch (e) {
+      console.error(e);
+      S.registrando = false;
+      err.textContent = erroFirebase(e); btn.disabled = false;
+    }
+  },
+  async plantio(f) {
+    const v = dadosForm(f);
+    const dados = {
+      cultura: v.cultura.trim(), variedade: v.variedade.trim(), data: v.data,
+      area: numero(v.area), qtd: numero(v.qtd), espL: numero(v.espL), espP: numero(v.espP), espG: numero(v.espG), vazao: numero(v.vazao),
+    };
+    const atual = S.view === 'plantioForm' ? P() : null;
+    await seguro(async () => {
+      if (atual) {
+        gravar(updateDoc(doc(db, 'plantios', atual.id), dados));
+        Object.assign(atual, dados);
+      } else {
+        const donoId = ehTecnico() ? S.clienteId : S.user.uid;
+        const tecnicoId = S.admin ? (clienteAtual()?.tecnicoId || null) : ehTecnico() ? S.user.uid : (S.perfil.tecnicoId || null);
+        const novo = { ...dados, donoId, tecnicoId, criadoEm: serverTimestamp() };
+        const ref = doc(collection(db, 'plantios'));
+        gravar(setDoc(ref, novo));
+        S.plantios.unshift({ id: ref.id, ...novo });
+        S.dados[ref.id] = { plano: [], aplicacoes: [], gastos: [], colheitas: [] };
+        S.selId = ref.id;
+      }
+      S.view = 'inicio'; render();
+    }, 'Plantio salvo');
+  },
+  async plano(f) {
+    const v = dadosForm(f);
+    await seguro(async () => {
+      const p = P();
+      const dados = { data: v.data, semana: C.semana(p.data, C.parseISO(v.data)), produto: v.produto.trim(), qtd: Number(v.qtd), unidade: v.unidade, obs: v.obs.trim() };
+      if (!emEdicao('plano')) dados.feito = false;
+      toast(await salvarLancamento('plano', dados) || 'Adicionado ao plano');
+      render();
+    });
+  },
+  async aplicacao(f) {
+    const v = dadosForm(f);
+    if (!v.produtos.trim() && !v.alvo.trim()) { toast('Escreva o alvo ou os produtos.'); return; }
+    await seguro(async () => {
+      const feito = f.elements.feita.checked;
+      const e = emEdicao('aplicacoes');
+      const feitoEm = feito ? (e?.feitoEm || v.data) : null;
+      toast(await salvarLancamento('aplicacoes', { data: v.data, alvo: v.alvo.trim(), produtos: v.produtos.trim(), obs: v.obs.trim(), carencia: numero(v.carencia), feito, feitoEm }) || 'Salvo');
+      render();
+    });
+  },
+  async gasto(f) {
+    const v = dadosForm(f);
+    await seguro(async () => {
+      toast(await salvarLancamento('gastos', { data: v.data, cat: v.cat, desc: v.desc.trim(), valor: Number(v.valor) }) || 'Gasto lançado');
+      render();
+    });
+  },
+  async colheita(f) {
+    const v = dadosForm(f);
+    await seguro(async () => {
+      toast(await salvarLancamento('colheitas', { data: v.data, caixas: Number(v.caixas), preco: Number(v.preco) }) || 'Colheita lançada');
+      render();
+    });
+  },
+  async vincular(f) {
+    if (precisaInternet()) return;
+    const codigo = dadosForm(f).codigo.trim().toUpperCase();
+    await seguro(async () => {
+      const snap = await getDoc(doc(db, 'codigos', codigo));
+      if (!snap.exists()) { toast('Código não encontrado. Confira com o técnico.'); return; }
+      const tecnicoId = snap.data().tecnicoId;
+      await updateDoc(doc(db, 'users', S.user.uid), { tecnicoId, codigoVinculo: codigo });
+      Object.assign(S.perfil, { tecnicoId, codigoVinculo: codigo });
+      await atualizarTecnicoDosPlantios(tecnicoId);
+      toast('Técnico vinculado');
+      render();
+    });
+  },
+  async nome(f) {
+    const nome = dadosForm(f).nome.trim();
+    await seguro(async () => {
+      gravar(updateDoc(doc(db, 'users', S.user.uid), { nome }));
+      S.perfil.nome = nome; render();
+    }, 'Nome salvo');
+  },
+};
+
+async function atribuirTecnico(prodId, tecId) {
+  const tec = S.todos.find(u => u.id === tecId);
+  const dados = { tecnicoId: tecId || null, codigoVinculo: tec?.codigo || null };
+  await updateDoc(doc(db, 'users', prodId), dados);
+  const dele = S.plantios.filter(p => p.donoId === prodId);
+  if (dele.length) {
+    const b = writeBatch(db);
+    dele.forEach(p => { b.update(doc(db, 'plantios', p.id), { tecnicoId: dados.tecnicoId }); p.tecnicoId = dados.tecnicoId; });
+    await b.commit();
+  }
+  const u = S.todos.find(x => x.id === prodId);
+  if (u) Object.assign(u, dados);
+  S.clientes = S.todos.filter(x => x.tecnicoId === S.user.uid);
+}
+
+async function atualizarTecnicoDosPlantios(tecnicoId) {
+  const meus = S.plantios.filter(p => p.donoId === S.user.uid);
+  if (!meus.length) return;
+  const b = writeBatch(db);
+  meus.forEach(p => { b.update(doc(db, 'plantios', p.id), { tecnicoId }); p.tecnicoId = tecnicoId; });
+  await b.commit();
+}
+
+const acoes = {
+  modoLogin: el => { S.modoLogin = el.dataset.v; render(); },
+  papel: el => { S.papelNovo = el.dataset.v; document.querySelectorAll('.papel').forEach(b => b.classList.toggle('ativo', b.dataset.v === S.papelNovo)); },
+  async esqueci() {
+    const email = document.querySelector('input[name=email]')?.value.trim();
+    if (!email) { document.getElementById('erroLogin').textContent = 'Digite o seu e-mail acima e clique de novo.'; return; }
+    await seguro(() => sendPasswordResetEmail(auth, email), 'Enviamos um e-mail para trocar a senha.');
+  },
+  ir: el => { S.view = el.dataset.v; S.editando = null; render(); window.scrollTo(0, 0); },
+  sel: el => { S.selId = el.dataset.id; S.editando = null; if (S.view === 'plantioForm' || S.view === 'plantioNovo') S.view = 'inicio'; render(); },
+  novoPlantio: () => { S.view = 'plantioNovo'; render(); window.scrollTo(0, 0); },
+  editarPlantio: () => { S.view = 'plantioForm'; render(); },
+  clientes: () => { S.clienteId = null; S.view = 'clientes'; render(); },
+  aba: el => { S.aba = el.dataset.v; render(); },
+  abrirCliente: el => { S.clienteId = el.dataset.id; S.selId = plantiosVisiveis()[0]?.id || null; S.view = 'inicio'; render(); window.scrollTo(0, 0); },
+  async recarregar() { await seguro(async () => { await carregarTudo(); render(); }, 'Atualizado'); },
+  async feito(el) {
+    const p = P(); const it = D(p.id).plano.find(x => x.id === el.dataset.id);
+    if (!it) return;
+    const feito = !it.feito;
+    await seguro(async () => {
+      gravar(updateDoc(doc(db, 'plantios', p.id, 'plano', it.id), { feito, feitoEm: feito ? hoje() : null }));
+      it.feito = feito; it.feitoEm = feito ? hoje() : null; render();
+    });
+  },
+  async feitoAplic(el) {
+    const p = P(); const a = D(p.id).aplicacoes.find(x => x.id === el.dataset.id);
+    if (!a) return;
+    const feito = !aplicFeita(a);
+    await seguro(async () => {
+      gravar(updateDoc(doc(db, 'plantios', p.id, 'aplicacoes', a.id), { feito, feitoEm: feito ? hoje() : null }));
+      a.feito = feito; a.feitoEm = feito ? hoje() : null; render();
+    }, feito ? 'Aplicação marcada como feita' : 'Desmarcada');
+  },
+  menu: el => { S.menu = S.menu === el.dataset.id ? null : el.dataset.id; render(); },
+  editar: el => {
+    const vistas = { plano: 'adubacao', aplicacoes: 'aplicacoes', gastos: 'gastos', colheitas: 'colheita' };
+    S.menu = null; S.editando = { col: el.dataset.col, id: el.dataset.id }; S.view = vistas[el.dataset.col];
+    render(); window.scrollTo(0, 0);
+    document.querySelector('form.editando input, form.editando textarea')?.focus({ preventScroll: true });
+  },
+  cancelarEdicao: () => { S.editando = null; render(); },
+  async apagar(el) {
+    S.menu = null;
+    if (!confirm('Deletar este lançamento?')) { render(); return; }
+    const p = P(); const col = el.dataset.col; const id = el.dataset.id;
+    await seguro(async () => {
+      gravar(deleteDoc(doc(db, 'plantios', p.id, col, id)));
+      S.dados[p.id][col] = D(p.id)[col].filter(x => x.id !== id);
+      if (S.editando?.id === id) S.editando = null;
+      render();
+    }, 'Deletado');
+  },
+  async apagarPlantio() {
+    const p = P();
+    if (!confirm(`Apagar o plantio ${p.cultura}? Os lançamentos dele deixam de aparecer.`)) return;
+    await seguro(async () => {
+      gravar(deleteDoc(doc(db, 'plantios', p.id)));
+      S.plantios = S.plantios.filter(x => x.id !== p.id);
+      S.selId = plantiosVisiveis()[0]?.id || null; S.view = 'inicio'; render();
+    }, 'Plantio apagado');
+  },
+  async desvincular() {
+    if (precisaInternet()) return;
+    if (!confirm('Desvincular o técnico? Ele deixa de ver os seus plantios.')) return;
+    await seguro(async () => {
+      // Primeiro o perfil, depois os plantios: as regras conferem o técnico do perfil.
+      await updateDoc(doc(db, 'users', S.user.uid), { tecnicoId: null, codigoVinculo: null });
+      Object.assign(S.perfil, { tecnicoId: null, codigoVinculo: null });
+      await atualizarTecnicoDosPlantios(null);
+      render();
+    }, 'Técnico desvinculado');
+  },
+  async sair() { await signOut(auth); },
+};
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-a]');
+  // Clicou fora do menu ⋯: fecha.
+  if (S.menu && !e.target.closest('.menu-wrap')) { S.menu = null; if (!el) { render(); return; } }
+  if (!el || !acoes[el.dataset.a]) return;
+  e.preventDefault();
+  acoes[el.dataset.a](el);
+});
+document.addEventListener('change', e => {
+  const ck = e.target.closest('input[data-perm]');
+  if (ck && S.admin) {
+    if (precisaInternet()) { ck.checked = !ck.checked; return; }
+    const tecId = ck.dataset.perm;
+    const novo = { ...(S.perms[tecId] || PERM_PADRAO), [ck.dataset.k]: ck.checked };
+    seguro(async () => { await setDoc(doc(db, 'permissoes', tecId), novo); S.perms[tecId] = novo; }, 'Permissão salva');
+    return;
+  }
+  const sel = e.target.closest('select[data-atribuir]');
+  if (!sel || !S.admin) return;
+  if (precisaInternet()) { render(); return; }
+  const prod = S.todos.find(u => u.id === sel.dataset.atribuir);
+  const tecNome = sel.value ? nomeUsuario(sel.value) : 'nenhum técnico';
+  if (!confirm(`Passar ${prod?.nome || 'este produtor'} para ${tecNome}?`)) { render(); return; }
+  seguro(async () => { await atribuirTecnico(sel.dataset.atribuir, sel.value); render(); }, 'Técnico alterado');
+});
+document.addEventListener('submit', e => {
+  const f = e.target.closest('form[data-f]');
+  if (!f || !formularios[f.dataset.f]) return;
+  e.preventDefault();
+  formularios[f.dataset.f](f);
+});
