@@ -97,3 +97,74 @@ export function porDia(lista, dataDe) {
   lista.forEach(x => { const d = dataDe(x) || ''; if (!m.has(d)) m.set(d, []); m.get(d).push(x); });
   return [...m.entries()].sort((a, b) => b[0].localeCompare(a[0]));
 }
+
+// ---------- programas de adubação ----------
+const NOMES_DIA = { dom: 0, seg: 1, ter: 2, qua: 3, qui: 4, sex: 5, 'sáb': 6, sab: 6 };
+
+// Data de um dia da semana (seg, ter...) dentro da semana N do programa.
+// Semana 1 = dias 1 a 7 depois do transplante; cada janela de 7 dias tem todos os dias da semana uma vez.
+export function dataNaSemana(dataPlantio, semanaN, dia) {
+  const inicio = somarDias(dataPlantio, (semanaN - 1) * 7 + 1);
+  const alvo = NOMES_DIA[dia];
+  for (let k = 0; k < 7; k++) {
+    const d = somarDias(inicio, k);
+    if (parseISO(d).getDay() === alvo) return d;
+  }
+  return inicio;
+}
+
+// Converte o total (g ou mL) para uma quantidade fácil de pesar.
+export function quantidade(totalBase, unidadeBase) {
+  const liq = unidadeBase === 'mL';
+  const ind = !unidadeBase;
+  if (totalBase >= 1000) {
+    return { qtd: Math.round(totalBase / 10) / 100, unidade: ind ? 'kg/L' : liq ? 'L' : 'kg' };
+  }
+  return { qtd: Math.round(totalBase * 10) / 10, unidade: ind ? 'g/mL' : liq ? 'mL' : 'g' };
+}
+
+// Gera os dias de adubação de um programa para um plantio, a partir de uma data.
+// Retorna [{ data, semana, itens: [{ produto, dosePlanta, qtd, unidade, bio }] }], um por dia.
+export function gerarPlano(programa, plantio, { aPartirDe, unidades = {}, ajustes = [] } = {}) {
+  const pes = Number(plantio.qtd) || 0;
+  const dias = new Map();
+  for (const [semStr, itens] of Object.entries(programa.semanas)) {
+    const sem = Number(semStr);
+    for (const [produto, dose0, diasApl, bio] of itens) {
+      let dose = dose0;
+      for (const a of ajustes) if (a.produto === produto && sem >= a.aPartirSemana) dose *= 1 + a.pct / 100;
+      dose = Math.round(dose * 1000) / 1000;
+      const lista = diasApl.length ? diasApl : ['seg'];
+      for (const dia of lista) {
+        const data = dataNaSemana(plantio.data, sem, dia);
+        if (aPartirDe && data < aPartirDe) continue;
+        const q = quantidade(dose * pes, unidades[produto]);
+        if (!dias.has(data)) dias.set(data, { data, semana: sem, itens: [] });
+        dias.get(data).itens.push({ produto, dosePlanta: dose, qtd: q.qtd, unidade: q.unidade, bio: !!bio, ...(diasApl.length ? {} : { diaLivre: true }) });
+      }
+    }
+  }
+  return [...dias.values()].sort((a, b) => a.data.localeCompare(b.data));
+}
+
+// Nutrientes (g por planta) de uma lista de itens, pela garantia de cada produto.
+export function nutrientes(itens, garantias) {
+  const t = { N: 0, P2O5: 0, K2O: 0, Ca: 0, Mg: 0 };
+  for (const it of itens) {
+    const g = garantias[it.produto];
+    if (!g) continue;
+    for (const k of Object.keys(t)) t[k] += (Number(it.dosePlanta) || 0) * (g[k] || 0) / 100;
+  }
+  return t;
+}
+
+// Semana do programa: dias 1 a 7 depois do transplante = semana 1 (o dia do transplante conta como semana 1).
+export function semanaPrograma(dataPlantio, hoje = new Date()) {
+  const d = dias(dataPlantio, hoje);
+  return d <= 0 ? 1 : Math.floor((d - 1) / 7) + 1;
+}
+
+// Converte uma quantidade digitada para g ou mL.
+export function paraBase(qtd, unidade) {
+  return ['kg', 'L', 'kg/L'].includes(unidade) ? Number(qtd) * 1000 : unidade === 'sacos' ? NaN : Number(qtd);
+}

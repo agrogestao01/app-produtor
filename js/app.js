@@ -10,6 +10,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
 import * as C from './calc.js';
+import { PROGRAMAS, GARANTIAS, UNIDADES } from './programas.js';
 
 const APP_NOME = 'Agro Gestão';
 
@@ -29,7 +30,7 @@ const S = {
   modoLogin: 'entrar', papelNovo: 'produtor', registrando: false,
   plantios: [], clientes: [], dados: {}, admin: false, todos: [], aba: 'meus',
   perm: { adubacao: true, aplicacoes: true, financeiro: false }, perms: {},
-  menu: null, editando: null,
+  menu: null, editando: null, trocarPrograma: false, previa: null, verFuturo: false, verPassado: false, avulsa: false, ajustar: false,
   selId: null, clienteId: null, view: 'inicio',
 };
 
@@ -349,18 +350,23 @@ const botoesForm = (e, textoNovo) => `<div class="acoes">
 const classeForm = e => `card${e ? ' editando' : ''}`;
 
 // ----- adubação -----
+const itensDe = x => x.itens || [{ produto: x.produto, qtd: x.qtd, unidade: x.unidade }];
+
 function itemPlano(x, mostrarDia = false) {
   const p = P();
-  const podeApagar = podeMontarPlano(p);
+  const podeEditar = podeMontarPlano(p);
   const dia = dataPlano(x, p);
   const atrasado = !x.feito && dia < hoje();
-  return `<div class="item ${x.feito ? 'feito' : ''}">
+  const itens = itensDe(x);
+  return `<div class="item ${x.feito ? 'feito' : ''}" style="align-items:flex-start">
     <button class="check ${x.feito ? 'on' : ''}" data-a="feito" data-id="${esc(x.id)}" aria-label="${x.feito ? 'Desmarcar' : 'Marcar como feito'}">${x.feito ? svg('check', 3) : ''}</button>
-    <div class="txt"><b>${esc(x.produto)}</b>${x.obs ? `<small>${esc(x.obs)}</small>` : ''}
+    <div class="txt">
+      ${itens.map(i => `<div class="prod"><span><b>${esc(i.produto)}</b>${i.bio ? ' <span class="tag t-irrig">bioestimulante</span>' : ''}${i.dosePlanta != null ? `<small>${num(i.dosePlanta, 2)} por planta${i.diaLivre ? ' · dia livre na semana' : ''}</small>` : ''}</span><span class="num">${num(i.qtd, 2)} ${esc(i.unidade)}</span></div>`).join('')}
+      ${x.obs ? `<small>${esc(x.obs)}</small>` : ''}
       ${mostrarDia ? `<small class="${atrasado ? 'vermelho' : ''}">${tituloDia(dia)}${atrasado ? ' · atrasada' : ''}</small>` : ''}
-      ${x.feito && x.feitoEm ? `<small class="verde">Feito em ${fdataCurta(x.feitoEm)}</small>` : ''}</div>
-    <div class="num">${num(x.qtd, 2)} ${esc(x.unidade)}</div>
-    ${podeApagar ? opcoes('plano', x.id) : ''}
+      ${x.feito && x.feitoEm ? `<small class="verde">Feito em ${fdataCurta(x.feitoEm)}</small>` : ''}
+    </div>
+    ${podeEditar ? opcoes('plano', x.id) : ''}
   </div>`;
 }
 
@@ -373,7 +379,67 @@ function cabecalhoDia(iso, itens, feitoDe, p) {
   return `<div class="card-topo" style="margin-bottom:2px">
     <h2>${tituloDia(iso)}</h2>
     <span class="tag ${tudo ? 'ok' : atrasado ? 't-praga' : 't-trato'}">${tudo ? 'Concluído' : atrasado ? 'Atrasado · ' : ''}${tudo ? '' : `${feitos} de ${itens.length} feito`}</span>
-  </div>${p ? `<div class="rot">Semana ${C.semana(p.data, C.parseISO(iso))} do plantio</div>` : ''}`;
+  </div>${p ? `<div class="rot">Semana ${C.semanaPrograma(p.data, C.parseISO(iso))} do plantio</div>` : ''}`;
+}
+
+const UNIDS = ['kg', 'g', 'L', 'mL', 'kg/L', 'g/mL', 'sacos'];
+const linhaProduto = (i = {}) => `<div class="linha-prod">
+    <input name="produto" list="produtos" placeholder="Produto" value="${esc(i.produto || '')}" aria-label="Produto">
+    <input name="qtd" type="number" step="any" min="0" placeholder="Qtd" value="${esc(i.qtd ?? '')}" aria-label="Quantidade">
+    <select name="unidade" aria-label="Unidade">${UNIDS.map(u => `<option ${u === (i.unidade || 'kg') ? 'selected' : ''}>${u}</option>`).join('')}</select>
+    <button type="button" class="x" data-a="remLinha" aria-label="Tirar produto">×</button>
+  </div>`;
+
+const fmtNut = t => ['N', 'P2O5', 'K2O', 'Ca', 'Mg'].map(k => `<div><div class="rot">${k === 'P2O5' ? 'P₂O₅' : k === 'K2O' ? 'K₂O' : k}</div><div class="val" style="font-size:15px">${num(t[k], 2)}</div></div>`).join('');
+
+function cardPrograma(p) {
+  const prog = PROGRAMAS.find(x => x.id === p.programaId);
+  const pode = podeMontarPlano(p);
+  if (!pode) return prog ? `<section class="card"><div class="rot">Programa de adubação</div><b>${esc(prog.nome)}</b></section>` : '';
+  if (!prog || S.trocarPrograma) {
+    const mesma = PROGRAMAS.filter(x => (p.cultura || '').trim() && x.cultura.toLowerCase().includes((p.cultura || '').trim().toLowerCase().split(' ')[0]));
+    const lista = [...mesma, ...PROGRAMAS.filter(x => !mesma.includes(x))];
+    return `<form class="card" data-f="programa">
+      <h2>Programa de adubação</h2>
+      <p class="rot" style="margin:4px 0 10px">O app cria os dias de adubação deste plantio, de hoje em diante, com as doses por planta × ${num(p.qtd)} pés. Depois dá para editar qualquer dia.</p>
+      <label>Programa<select name="programa" required>${lista.map(x => `<option value="${esc(x.id)}" ${x.id === p.programaId ? 'selected' : ''}>${esc(x.nome)}</option>`).join('')}</select></label>
+      ${!(Number(p.qtd) > 0) ? '<p class="alerta">Cadastre a quantidade de pés do plantio antes (Editar plantio).</p>' : ''}
+      <div class="acoes">${prog ? '<button type="button" class="btn sec" data-a="cancelarPrograma">Cancelar</button>' : ''}<button class="btn" type="submit" ${Number(p.qtd) > 0 ? '' : 'disabled'}>${prog ? 'Trocar programa' : 'Aplicar programa'}</button></div>
+    </form>`;
+  }
+  const d = D(p.id);
+  const semP = C.semanaPrograma(p.data);
+  const daSemana = d.plano.filter(x => Number(x.semana) === semP).flatMap(itensDe);
+  const produtos = [...new Set(Object.values(prog.semanas).flat().map(i => i[0]))];
+  const pr = S.previa && S.previa.pid === p.id ? S.previa : null;
+  return `<section class="card">
+    <div class="card-topo"><h2>Programa de adubação</h2><button class="link" data-a="trocarPrograma">Trocar</button></div>
+    <b>${esc(prog.nome)}</b>
+    ${prog.fases ? `<div class="rot" style="margin-top:4px">${esc(prog.fases)}</div>` : ''}
+    ${prog.notas.map(n => `<div class="rot">${esc(n)}</div>`).join('')}
+    <div class="rot" style="margin-top:10px">Nutrientes da semana ${semP} (g por planta, só produtos com garantia cadastrada)</div>
+    <div class="nut">${fmtNut(C.nutrientes(daSemana, GARANTIAS))}</div>
+    ${(p.ajustes || []).length ? `<div class="rot" style="margin-top:10px">Ajustes feitos</div>${p.ajustes.map(a => `<div style="font-size:13px">${esc(a.produto)} ${a.pct > 0 ? '+' : ''}${num(a.pct)}% a partir da semana ${a.aPartirSemana} <span class="rot">(${fdataCurta(a.em)})</span></div>`).join('')}` : ''}
+    <div class="acoes"><button class="btn sec" data-a="abrir" data-v="ajustar">${S.ajustar ? 'Fechar ajuste' : 'Ajustar um produto'}</button><button class="btn sec" data-a="abrir" data-v="avulsa">${S.avulsa ? 'Fechar avulsa' : '+ Adubação avulsa'}</button></div>
+  </section>
+  ${S.ajustar || pr ? `<form class="card" data-f="previaAjuste">
+    <h2>Ajustar um produto</h2>
+    <p class="rot" style="margin:4px 0 10px">Muda a dose desse produto nos dias ainda não feitos, a partir da semana escolhida, e mostra o efeito nos nutrientes antes de aplicar.</p>
+    <div class="campos">
+      <label class="cheio">Produto<select name="produto">${produtos.map(x => `<option ${pr && pr.produto === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>
+      <label>Mudar (%)<input name="pct" type="number" step="1" required placeholder="Ex.: 20 ou -30" value="${pr ? pr.pct : ''}"></label>
+      <label>A partir da semana<input name="semana" type="number" min="1" required value="${pr ? pr.aPartirSemana : semP}"></label>
+    </div>
+    <div class="acoes"><button class="btn sec" type="submit">Ver efeito</button></div>
+    ${pr ? `<div class="previa">
+      <div class="rot">${esc(pr.produto)} muda em ${pr.dias} dias. Total por planta das semanas ${pr.semanas} (todos os produtos):</div>
+      <div class="rot" style="margin-top:6px">Antes</div><div class="nut">${fmtNut(pr.antes)}</div>
+      <div class="rot" style="margin-top:6px">Depois</div><div class="nut">${fmtNut(pr.depois)}</div>
+      <div class="rot" style="margin-top:6px">Diferença</div><div class="nut">${['N', 'P2O5', 'K2O', 'Ca', 'Mg'].map(k => { const a = pr.antes[k], d = pr.depois[k]; const pc = a > 0 ? (d - a) / a * 100 : 0; return `<div class="val" style="font-size:14px;${pc > 0.05 ? 'color:var(--green)' : pc < -0.05 ? 'color:var(--red)' : ''}">${pc > 0.05 ? '+' : ''}${num(pc, 1)}%</div>`; }).join('')}</div>
+      ${GARANTIAS[pr.produto] ? '' : '<p class="alerta">Esse produto não tem garantia cadastrada, então os nutrientes não mudam na conta.</p>'}
+      <div class="acoes"><button type="button" class="btn sec" data-a="cancelarPrevia">Cancelar</button><button type="button" class="btn" data-a="aplicarAjuste">Aplicar ajuste</button></div>
+    </div>` : ''}
+  </form>` : ''}`;
 }
 
 function viewAdubacao(p) {
@@ -381,22 +447,41 @@ function viewAdubacao(p) {
   const pode = podeMontarPlano(p);
   const dias = C.porDia(d.plano, x => dataPlano(x, p));
   const e = emEdicao('plano');
-  const un = e?.unidade || 'kg';
+  const linhas = e ? itensDe(e) : [{}];
   return `
-  ${pode ? `<form class="${classeForm(e)}" data-f="plano">
-    <h2 style="margin-bottom:10px">${e ? 'Editar adubação' : 'Mandar adubação'}</h2>
+  ${cardPrograma(p)}
+  ${pode && (e || S.avulsa || !PROGRAMAS.some(x => x.id === p.programaId)) ? `<form class="${classeForm(e)}" data-f="plano">
+    <h2 style="margin-bottom:10px">${e ? 'Editar adubação do dia' : 'Mandar adubação avulsa'}</h2>
     <div class="campos">
-      <label>Dia<input name="data" type="date" value="${esc(e ? dataPlano(e, p) : hoje())}" required></label>
-      <label>Unidade<select name="unidade">${['kg', 'g', 'L', 'mL', 'sacos'].map(u => `<option ${u === un ? 'selected' : ''}>${u}</option>`).join('')}</select></label>
-      <label class="cheio">Produto<input name="produto" list="produtos" required placeholder="Ex.: Nitrato de cálcio" value="${val(e, 'produto')}"></label>
-      <label>Quantidade<input name="qtd" type="number" step="any" min="0" required value="${val(e, 'qtd')}"></label>
-      <label>Observação<input name="obs" placeholder="Ex.: dividir em 3" value="${val(e, 'obs')}"></label>
+      <label class="cheio">Dia<input name="data" type="date" value="${esc(e ? dataPlano(e, p) : hoje())}" required></label>
     </div>
-    <datalist id="produtos">${PRODUTOS.map(x => `<option value="${x}">`).join('')}</datalist>
+    <div class="rot" style="margin:10px 0 4px">Produtos (quantidade total para o plantio)</div>
+    <div class="linhas">${linhas.map(linhaProduto).join('')}</div>
+    <button type="button" class="link" data-a="addLinha">+ Outro produto</button>
+    <label style="margin-top:8px">Observação<input name="obs" placeholder="Ex.: dividir em 3" value="${val(e, 'obs')}"></label>
+    <datalist id="produtos">${[...new Set([...PRODUTOS, ...Object.keys(GARANTIAS)])].map(x => `<option value="${esc(x)}">`).join('')}</datalist>
     ${botoesForm(e, 'Adicionar ao plano')}
   </form>` : ''}
-  ${dias.length ? dias.map(([dia, itens]) => `<section class="card">${cabecalhoDia(dia, itens, x => x.feito, p)}${itens.map(x => itemPlano(x)).join('')}</section>`).join('')
-    : `<section class="card"><div class="vazio">${pode ? 'Escolha o dia e adicione os produtos acima.' : 'O técnico ainda não mandou o plano.'}</div></section>`}`;
+  ${dias.length ? listaDias(dias, p) : `<section class="card"><div class="vazio">${pode ? 'Aplique um programa ou mande uma adubação avulsa.' : 'O técnico ainda não mandou o plano.'}</div></section>`}`;
+}
+
+// Atrasados e próximas 2 semanas primeiro, em ordem de data; o resto fica atrás de botões.
+function listaDias(dias, p) {
+  const hj = hoje(), limite = C.somarDias(hj, 13);
+  const asc = [...dias].reverse();
+  const quadro = ([dia, itens]) => `<section class="card">${cabecalhoDia(dia, itens, x => x.feito, p)}${itens.map(x => itemPlano(x)).join('')}</section>`;
+  const atrasados = asc.filter(([d, it]) => d < hj && it.some(x => !x.feito));
+  const passados = dias.filter(([d, it]) => d < hj && it.every(x => x.feito));
+  const proximos = asc.filter(([d]) => d >= hj && d <= limite);
+  const futuro = asc.filter(([d]) => d > limite);
+  return `
+    ${atrasados.length ? `<div class="semana-tit vermelho" style="margin:4px 2px 0">Atrasados</div>${atrasados.map(quadro).join('')}` : ''}
+    <div class="semana-tit agora" style="margin:4px 2px 0">Próximas 2 semanas</div>
+    ${proximos.length ? proximos.map(quadro).join('') : '<section class="card"><div class="vazio">Nada programado para as próximas 2 semanas.</div></section>'}
+    ${futuro.length ? (S.verFuturo ? futuro.map(quadro).join('') + '<button class="btn sec" data-a="verFuturo">Esconder as semanas seguintes</button>'
+      : `<button class="btn sec" data-a="verFuturo">Ver as semanas seguintes (${futuro.length} dias)</button>`) : ''}
+    ${passados.length ? (S.verPassado ? '<div class="semana-tit" style="margin:4px 2px 0">Já feitos</div>' + passados.map(quadro).join('') + '<button class="btn sec" data-a="verPassado">Esconder os dias já feitos</button>'
+      : `<button class="btn sec" data-a="verPassado">Ver dias já feitos (${passados.length})</button>`) : ''}`;
 }
 
 // ----- aplicações -----
@@ -626,7 +711,51 @@ async function salvarLancamento(col, dados) {
   return null;
 }
 
+async function aplicarPrograma(p, prog) {
+  const d = D(p.id);
+  // Tira os dias futuros, ainda não feitos, que vieram de programa; os avulsos e os já feitos ficam.
+  const sair = d.plano.filter(x => x.origem === 'programa' && !x.feito && dataPlano(x, p) >= hoje());
+  const novos = C.gerarPlano(prog, p, { aPartirDe: hoje(), unidades: UNIDADES });
+  // Uma gravação por dia (as regras de segurança consultam o plantio em cada uma; em lote isso tem limite).
+  gravar(updateDoc(doc(db, 'plantios', p.id), { programaId: prog.id, ajustes: [] }));
+  sair.forEach(x => gravar(deleteDoc(doc(db, 'plantios', p.id, 'plano', x.id))));
+  const criados = novos.map(dia => {
+    const ref = doc(collection(db, 'plantios', p.id, 'plano'));
+    const dados = { ...dia, obs: '', feito: false, origem: 'programa', programaId: prog.id, criadoPor: S.user.uid, criadoEm: serverTimestamp() };
+    gravar(setDoc(ref, dados));
+    return { id: ref.id, ...dados };
+  });
+  d.plano = d.plano.filter(x => !sair.includes(x)).concat(criados);
+  p.programaId = prog.id; p.ajustes = [];
+  return criados.length;
+}
+
 const formularios = {
+  async programa(f) {
+    const p = P(); const prog = PROGRAMAS.find(x => x.id === dadosForm(f).programa);
+    if (!prog) return;
+    if (p.programaId && !confirm('Trocar o programa? Os dias futuros que ainda não foram feitos serão refeitos com o programa novo.')) return;
+    await seguro(async () => {
+      const n = await aplicarPrograma(p, prog);
+      S.trocarPrograma = false; render();
+      toast(n ? `${n} dias de adubação criados` : 'O programa já terminou para a data deste plantio');
+    });
+  },
+  previaAjuste(f) {
+    const p = P(); const v = dadosForm(f);
+    const pct = Number(v.pct); const aPartirSemana = Number(v.semana);
+    if (!pct || pct <= -100) { toast('Coloque um percentual, ex.: 20 ou -30.'); return; }
+    // Período: todos os dias futuros, ainda não feitos, do programa, a partir da semana escolhida.
+    const periodo = D(p.id).plano.filter(x => x.origem === 'programa' && !x.feito && dataPlano(x, p) >= hoje() && Number(x.semana) >= aPartirSemana);
+    const alvos = periodo.filter(x => itensDe(x).some(i => i.produto === v.produto && i.dosePlanta != null));
+    if (!alvos.length) { toast('Nenhum dia futuro com esse produto a partir dessa semana.'); return; }
+    const todos = periodo.flatMap(itensDe);
+    const depois = todos.map(i => i.produto === v.produto ? { ...i, dosePlanta: i.dosePlanta * (1 + pct / 100) } : i);
+    const semanas = [...new Set(periodo.map(x => Number(x.semana)))];
+    S.previa = { pid: p.id, produto: v.produto, pct, aPartirSemana, alvos, dias: alvos.length, semanas: `${Math.min(...semanas)} a ${Math.max(...semanas)}`,
+      antes: C.nutrientes(todos, GARANTIAS), depois: C.nutrientes(depois, GARANTIAS) };
+    render();
+  },
   async login(f) {
     const v = dadosForm(f);
     const err = document.getElementById('erroLogin');
@@ -688,12 +817,30 @@ const formularios = {
   },
   async plano(f) {
     const v = dadosForm(f);
+    const p = P();
+    const pes = Number(p.qtd) || 0;
+    const nomes = f.querySelectorAll('[name=produto]'), qtds = f.querySelectorAll('[name=qtd]'), unis = f.querySelectorAll('[name=unidade]');
+    const e = emEdicao('plano');
+    const antigos = e ? itensDe(e) : [];
+    const itens = [];
+    nomes.forEach((n, k) => {
+      const produto = n.value.trim(); const qtd = Number(qtds[k].value); const unidade = unis[k].value;
+      if (!produto || !(qtd > 0)) return;
+      const ant = antigos.find(a => a.produto === produto);
+      const mesmo = ant && Number(ant.qtd) === qtd && ant.unidade === unidade;
+      const base = C.paraBase(qtd, unidade);
+      const it = { produto, qtd, unidade };
+      if (mesmo && ant.dosePlanta != null) it.dosePlanta = ant.dosePlanta;
+      else if (pes > 0 && isFinite(base)) it.dosePlanta = Math.round(base / pes * 1000) / 1000;
+      if (mesmo && ant.bio) it.bio = true;
+      itens.push(it);
+    });
+    if (!itens.length) { toast('Coloque pelo menos um produto com quantidade.'); return; }
     await seguro(async () => {
-      const p = P();
-      const dados = { data: v.data, semana: C.semana(p.data, C.parseISO(v.data)), produto: v.produto.trim(), qtd: Number(v.qtd), unidade: v.unidade, obs: v.obs.trim() };
-      if (!emEdicao('plano')) dados.feito = false;
+      const dados = { data: v.data, semana: C.semanaPrograma(p.data, C.parseISO(v.data)), itens, obs: v.obs.trim() };
+      if (!e) Object.assign(dados, { feito: false, origem: 'manual' });
       toast(await salvarLancamento('plano', dados) || 'Adicionado ao plano');
-      render();
+      S.avulsa = false; render();
     });
   },
   async aplicacao(f) {
@@ -775,8 +922,8 @@ const acoes = {
     if (!email) { document.getElementById('erroLogin').textContent = 'Digite o seu e-mail acima e clique de novo.'; return; }
     await seguro(() => sendPasswordResetEmail(auth, email), 'Enviamos um e-mail para trocar a senha.');
   },
-  ir: el => { S.view = el.dataset.v; S.editando = null; render(); window.scrollTo(0, 0); },
-  sel: el => { S.selId = el.dataset.id; S.editando = null; if (S.view === 'plantioForm' || S.view === 'plantioNovo') S.view = 'inicio'; render(); },
+  ir: el => { S.view = el.dataset.v; S.editando = null; S.previa = null; S.trocarPrograma = false; S.ajustar = false; S.avulsa = false; render(); window.scrollTo(0, 0); },
+  sel: el => { S.selId = el.dataset.id; S.editando = null; S.previa = null; S.trocarPrograma = false; if (S.view === 'plantioForm' || S.view === 'plantioNovo') S.view = 'inicio'; render(); },
   novoPlantio: () => { S.view = 'plantioNovo'; render(); window.scrollTo(0, 0); },
   editarPlantio: () => { S.view = 'plantioForm'; render(); },
   clientes: () => { S.clienteId = null; S.view = 'clientes'; render(); },
@@ -809,6 +956,34 @@ const acoes = {
     document.querySelector('form.editando input, form.editando textarea')?.focus({ preventScroll: true });
   },
   cancelarEdicao: () => { S.editando = null; render(); },
+  addLinha: el => { el.previousElementSibling.insertAdjacentHTML('beforeend', linhaProduto()); el.previousElementSibling.lastElementChild.querySelector('input').focus(); },
+  remLinha: el => { const l = el.closest('.linha-prod'); if (l.parentElement.children.length > 1) l.remove(); else l.querySelectorAll('input').forEach(i => { i.value = ''; }); },
+  trocarPrograma: () => { S.trocarPrograma = true; render(); },
+  cancelarPrograma: () => { S.trocarPrograma = false; render(); },
+  cancelarPrevia: () => { S.previa = null; render(); },
+  verFuturo: () => { S.verFuturo = !S.verFuturo; render(); },
+  abrir: el => { S[el.dataset.v] = !S[el.dataset.v]; render(); },
+  verPassado: () => { S.verPassado = !S.verPassado; render(); },
+  async aplicarAjuste() {
+    const p = P(); const pr = S.previa;
+    if (!pr || pr.pid !== p.id) return;
+    await seguro(async () => {
+      const pes = Number(p.qtd) || 0;
+      let n = 0;
+      for (const x of pr.alvos) {
+        x.itens = x.itens.map(i => {
+          if (i.produto !== pr.produto) return i;
+          const dose = Math.round(i.dosePlanta * (1 + pr.pct / 100) * 1000) / 1000;
+          return { ...i, dosePlanta: dose, ...C.quantidade(dose * pes, UNIDADES[i.produto]) };
+        });
+        gravar(updateDoc(doc(db, 'plantios', p.id, 'plano', x.id), { itens: x.itens })); n++;
+      }
+      const ajustes = [...(p.ajustes || []), { produto: pr.produto, pct: pr.pct, aPartirSemana: pr.aPartirSemana, em: hoje() }];
+      gravar(updateDoc(doc(db, 'plantios', p.id), { ajustes })); p.ajustes = ajustes;
+      S.previa = null; S.ajustar = false; render();
+      toast(`Ajuste aplicado em ${n} dia${n === 1 ? '' : 's'}`);
+    });
+  },
   async apagar(el) {
     S.menu = null;
     if (!confirm('Deletar este lançamento?')) { render(); return; }
