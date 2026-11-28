@@ -27,7 +27,8 @@ try {
 const S = {
   carregando: true, user: null, perfil: null,
   modoLogin: 'entrar', papelNovo: 'produtor', registrando: false,
-  plantios: [], clientes: [], dados: {},
+  plantios: [], clientes: [], dados: {}, admin: false, todos: [], aba: 'meus',
+  perm: { adubacao: true, aplicacoes: true, financeiro: false }, perms: {},
   selId: null, clienteId: null, view: 'inicio',
 };
 
@@ -74,13 +75,20 @@ const ehTecnico = () => S.perfil?.papel === 'tecnico';
 const plantiosVisiveis = () => ehTecnico() ? S.plantios.filter(p => p.donoId === S.clienteId) : S.plantios;
 const P = () => plantiosVisiveis().find(p => p.id === S.selId) || plantiosVisiveis()[0] || null;
 const D = pid => S.dados[pid] || { plano: [], aplicacoes: [], gastos: [], colheitas: [] };
-const podeMontarPlano = p => !!p && (p.tecnicoId === S.user.uid || (p.donoId === S.user.uid && !p.tecnicoId));
-const clienteAtual = () => S.clientes.find(c => c.id === S.clienteId);
+const PERM_PADRAO = { adubacao: true, aplicacoes: true, financeiro: false };
+// O que o usuário pode ver neste plantio. Técnico depende das permissões dadas pelo administrador.
+const pode = (chave, p = P()) => S.admin || !ehTecnico() || (p && p.donoId === S.user.uid) ? true : !!S.perm[chave];
+const ABA_PERM = { adubacao: 'adubacao', aplicacoes: 'aplicacoes', gastos: 'financeiro', colheita: 'financeiro' };
+const podeMontarPlano = p => !!p && (S.admin || (p.tecnicoId === S.user.uid && pode('adubacao', p)) || (p.donoId === S.user.uid && !p.tecnicoId));
+const clienteAtual = () => S.clientes.find(c => c.id === S.clienteId) || S.todos.find(c => c.id === S.clienteId);
+const tecnicos = () => S.todos.filter(u => u.papel === 'tecnico');
+const nomeUsuario = id => { const u = S.todos.find(x => x.id === id); return u ? (u.nome || u.email) : ''; };
 
 // ---------- dados ----------
 async function carregarDadosPlantio(pid) {
   const subs = ['plano', 'aplicacoes', 'gastos', 'colheitas'];
-  const res = await Promise.all(subs.map(s => getDocs(collection(db, 'plantios', pid, s))));
+  // Partes sem permissão (ex.: financeiro para técnico) voltam vazias.
+  const res = await Promise.all(subs.map(s => getDocs(collection(db, 'plantios', pid, s)).catch(() => ({ docs: [] }))));
   const d = {};
   subs.forEach((s, i) => { d[s] = res[i].docs.map(x => ({ id: x.id, ...x.data() })); });
   S.dados[pid] = d;
@@ -88,7 +96,18 @@ async function carregarDadosPlantio(pid) {
 
 async function carregarTudo() {
   const uid = S.user.uid;
-  if (ehTecnico()) {
+  if (S.admin) {
+    const [us, pl] = await Promise.all([getDocs(collection(db, 'users')), getDocs(collection(db, 'plantios'))]);
+    S.todos = us.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
+    S.clientes = S.todos.filter(u => u.tecnicoId === uid);
+    S.plantios = pl.docs.map(x => ({ id: x.id, ...x.data() }));
+    const pm = await getDocs(collection(db, 'permissoes'));
+    S.perms = Object.fromEntries(pm.docs.map(x => [x.id, { ...PERM_PADRAO, ...x.data() }]));
+  } else if (ehTecnico()) {
+    try {
+      const pm = await getDoc(doc(db, 'permissoes', uid));
+      S.perm = { ...PERM_PADRAO, ...(pm.exists() ? pm.data() : {}) };
+    } catch (e) { S.perm = { ...PERM_PADRAO }; }
     const [cl, pl] = await Promise.all([
       getDocs(query(collection(db, 'users'), where('tecnicoId', '==', uid))),
       getDocs(query(collection(db, 'plantios'), where('tecnicoId', '==', uid))),
@@ -113,6 +132,7 @@ async function iniciar(user) {
     S.perfil = { nome: user.displayName || user.email.split('@')[0], email: user.email, papel: 'produtor', tecnicoId: null, criadoEm: serverTimestamp() };
     await setDoc(doc(db, 'users', user.uid), S.perfil);
   }
+  try { S.admin = (await getDoc(doc(db, 'admins', user.uid))).exists(); } catch (e) { S.admin = false; }
   await carregarTudo();
   S.view = ehTecnico() ? 'clientes' : 'inicio';
 }
@@ -122,7 +142,7 @@ onAuthStateChanged(auth, async user => {
   S.carregando = true; render();
   try {
     if (user) await iniciar(user);
-    else Object.assign(S, { user: null, perfil: null, plantios: [], clientes: [], dados: {}, selId: null, clienteId: null, papelNovo: 'produtor', modoLogin: 'entrar' });
+    else Object.assign(S, { user: null, perfil: null, plantios: [], clientes: [], dados: {}, selId: null, clienteId: null, papelNovo: 'produtor', modoLogin: 'entrar', admin: false, todos: [], aba: 'meus' });
   } catch (e) { console.error(e); toast(erroFirebase(e)); }
   S.carregando = false; render();
 });
@@ -190,7 +210,8 @@ function topo({ voltar = '', titulo = '', sub = '', chips = true, curto = false 
 }
 
 function nav() {
-  const abas = [['inicio', 'Início'], ['adubacao', 'Adubação'], ['aplicacoes', 'Aplicações'], ['gastos', 'Gastos'], ['colheita', 'Colheita']];
+  const abas = [['inicio', 'Início'], ['adubacao', 'Adubação'], ['aplicacoes', 'Aplicações'], ['gastos', 'Gastos'], ['colheita', 'Colheita']]
+    .filter(([k]) => !ABA_PERM[k] || pode(ABA_PERM[k]));
   return `<nav class="nav">${abas.map(([k, l]) => `<button class="${S.view === k ? 'ativo' : ''}" data-a="ir" data-v="${k}">${svg(k)}<span>${l}</span></button>`).join('')}</nav>`;
 }
 
@@ -201,6 +222,7 @@ function telaPlantio() {
     return topo({ voltar, titulo: p && S.view === 'plantioForm' ? 'Editar plantio' : 'Novo plantio', curto: true }) +
       `<main class="sem-sobe">${formPlantio(S.view === 'plantioForm' ? p : null)}</main>`;
   }
+  if (ABA_PERM[S.view] && !pode(ABA_PERM[S.view])) S.view = 'inicio';
   const meta = `${num(p.area)} m² · ${num(p.qtd)} pés · ${C.dias(p.data)} dias · semana ${C.semana(p.data)}`;
   const titulo = `${esc(p.cultura)}${p.variedade ? ' · ' + esc(p.variedade) : ''}`;
   const corpo = {
@@ -218,8 +240,10 @@ function viewInicio(p) {
   const feitos = daSemana.filter(x => x.feito).length;
   const carencias = d.aplicacoes.filter(a => C.emCarencia(a));
   const ultimas = [...d.aplicacoes].sort((a, b) => (b.data || '').localeCompare(a.data || '')).slice(0, 2);
+  const fin = pode('financeiro'), adu = pode('adubacao'), apl = pode('aplicacoes');
+  const vaz = C.vazaoTotalLh(p);
   return `
-  <section class="card">
+  ${fin ? `<section class="card">
     <div class="tres">
       <div><div class="rot">Receita</div><div class="val">${brlCurto(r.receita)}</div></div>
       <div><div class="rot">Gastos</div><div class="val">${brlCurto(r.custo)}</div></div>
@@ -227,27 +251,31 @@ function viewInicio(p) {
     </div>
     ${r.pctGasto != null ? `<div class="barra"><span style="width:${r.pctGasto.toFixed(1)}%"></span></div>
     <div class="legenda"><span>Gastos ${num(r.pctGasto)}%</span><span>${r.lucro >= 0 ? 'Lucro ' + num(100 - r.pctGasto) + '%' : 'Prejuízo'}</span></div>` : ''}
-  </section>
-  ${carencias.length ? `<div class="alerta">Em carência: não colher antes de ${fdata(carencias.map(C.liberadoEm).sort().pop())}.</div>` : ''}
+  </section>` : ''}
+  ${apl && carencias.length ? `<div class="alerta">Em carência: não colher antes de ${fdata(carencias.map(C.liberadoEm).sort().pop())}.</div>` : ''}
   <section class="card tabela">
-    <div class="card-topo"><h2>Indicadores</h2><button class="link" data-a="editarPlantio">Editar plantio</button></div>
-    <div class="lin"><span>Caixas colhidas</span><span>${num(r.caixas)}</span></div>
+    <div class="card-topo"><h2>${fin ? 'Indicadores' : 'Plantio'}</h2><button class="link" data-a="editarPlantio">Editar plantio</button></div>
+    ${fin ? `<div class="lin"><span>Caixas colhidas</span><span>${num(r.caixas)}</span></div>
     <div class="lin"><span>Caixas por mil pés</span><span>${num(r.cxMil, 1)}</span></div>
     <div class="lin"><span>Preço médio da caixa</span><span>${brl(r.precoMedio)}</span></div>
     <div class="lin"><span>Custo por caixa</span><span>${brl(r.custoCx)}</span></div>
     <div class="lin"><span>Custo por pé</span><span>${brl(r.custoPe)}</span></div>
-    <div class="lin"><span>Lucro por caixa</span><span>${brl(r.lucroCx)}</span></div>
+    <div class="lin"><span>Lucro por caixa</span><span>${brl(r.lucroCx)}</span></div>`
+    : `<div class="lin"><span>Data de plantio</span><span>${fdata(p.data)}</span></div>
+    <div class="lin"><span>Espaçamento</span><span>${num(p.espL, 2)} × ${num(p.espP, 2)} m</span></div>
+    <div class="lin"><span>Gotejador</span><span>${num(p.espG, 2)} m · ${num(p.vazao, 1)} L/h</span></div>
+    <div class="lin"><span>Vazão do setor</span><span>${vaz ? num(vaz / 1000, 1) + ' m³/h' : '—'}</span></div>`}
   </section>
-  <section class="card">
+  ${adu ? `<section class="card">
     <div class="card-topo"><h2>Adubação da semana</h2><button class="link" data-a="ir" data-v="adubacao">Ver plano</button></div>
     ${daSemana.length ? `<div class="rot" style="margin-bottom:4px">${feitos} de ${daSemana.length} feito</div>${daSemana.map(itemPlano).join('')}`
       : `<div class="vazio">${p.tecnicoId ? 'O técnico não mandou adubação para esta semana.' : 'Nada programado para esta semana.'}</div>`}
-  </section>
-  <section class="card">
+  </section>` : ''}
+  ${apl ? `<section class="card">
     <div class="card-topo"><h2>Aplicações</h2><button class="link" data-a="ir" data-v="aplicacoes">Ver tudo</button></div>
     ${ultimas.length ? ultimas.map(itemAplicacao).join('') : '<div class="vazio">Nenhuma aplicação lançada.</div>'}
     <button class="btn sec" data-a="ir" data-v="aplicacoes" style="margin-top:8px">+ Lançar aplicação</button>
-  </section>`;
+  </section>` : ''}`;
 }
 
 // ----- adubação -----
@@ -400,29 +428,59 @@ function formPlantio(p) {
 }
 
 // ----- técnico: clientes -----
-function telaClientes() {
-  const sem = id => S.plantios.filter(p => p.donoId === id);
-  const cards = S.clientes.map(c => {
-    const ps = sem(c.id);
-    let pend = 0, car = 0;
-    ps.forEach(p => {
-      const d = D(p.id), s = C.semana(p.data);
-      pend += d.plano.filter(x => Number(x.semana) === s && !x.feito).length;
-      car += d.aplicacoes.filter(a => C.emCarencia(a)).length;
-    });
-    return `<button class="cliente" data-a="abrirCliente" data-id="${esc(c.id)}">
+function cardCliente(c, comTecnico) {
+  const ps = S.plantios.filter(p => p.donoId === c.id);
+  let pend = 0, car = 0;
+  ps.forEach(p => {
+    const d = D(p.id), s = C.semana(p.data);
+    pend += d.plano.filter(x => Number(x.semana) === s && !x.feito).length;
+    car += d.aplicacoes.filter(a => C.emCarencia(a)).length;
+  });
+  const abrir = `<button class="cliente" data-a="abrirCliente" data-id="${esc(c.id)}">
       <div class="linha"><b>${esc(c.nome || c.email)}</b><span class="rot">${ps.length} plantio${ps.length === 1 ? '' : 's'}</span></div>
       <div class="rot">${ps.map(p => esc(p.cultura) + ' · sem. ' + C.semana(p.data)).join(' — ') || 'Sem plantio cadastrado'}</div>
       ${pend || car ? `<div class="pills">${pend ? `<span class="tag t-trato">${pend} adubação pendente</span>` : ''}${car ? `<span class="tag t-praga">${car} em carência</span>` : ''}</div>` : ''}
     </button>`;
-  }).join('');
+  if (!comTecnico) return abrir;
+  return `<div class="card" style="padding:0;overflow:hidden">
+    <div style="border-bottom:1px solid var(--line2)">${abrir.replace('class="cliente"', 'class="cliente" style="border:0;border-radius:0"')}</div>
+    <label style="padding:10px 14px;display:flex;align-items:center;gap:10px">
+      <span style="white-space:nowrap">Técnico</span>
+      <select data-atribuir="${esc(c.id)}">
+        <option value="">Sem técnico</option>
+        ${tecnicos().map(t => `<option value="${esc(t.id)}" ${c.tecnicoId === t.id ? 'selected' : ''}>${esc(t.nome || t.email)}${t.id === S.user.uid ? ' (você)' : ''}</option>`).join('')}
+      </select>
+    </label>
+  </div>`;
+}
+
+function telaClientes() {
+  const todos = S.admin && S.aba === 'todos';
+  const produtores = S.todos.filter(u => u.papel !== 'tecnico');
+  let corpo;
+  if (todos) {
+    const resumoTec = tecnicos().map(t => {
+      const pm = S.perms[t.id] || PERM_PADRAO;
+      const ck = (k, l) => `<label style="display:inline-flex;align-items:center;gap:6px;color:var(--ink);font-size:13px"><input type="checkbox" data-perm="${esc(t.id)}" data-k="${k}" ${pm[k] ? 'checked' : ''} ${t.id === S.user.uid ? 'disabled' : ''} style="width:20px;min-height:20px;height:20px">${l}</label>`;
+      return `<div class="lin" style="flex-wrap:wrap"><span>${esc(t.nome || t.email)}${t.id === S.user.uid ? ' (você)' : ''} · código ${esc(t.codigo || '—')}</span><span>${(n => n + (n === 1 ? ' produtor' : ' produtores'))(produtores.filter(p => p.tecnicoId === t.id).length)}</span>
+        ${t.id === S.user.uid ? '' : `<div style="flex-basis:100%;display:flex;gap:14px;flex-wrap:wrap;padding-top:6px"><span class="rot" style="align-self:center">Pode ver:</span>${ck('adubacao', 'Adubação')}${ck('aplicacoes', 'Aplicações')}${ck('financeiro', 'Financeiro')}</div>`}</div>`;
+    }).join('');
+    const semTec = produtores.filter(p => !p.tecnicoId).length;
+    corpo = `<section class="card tabela"><h2 style="margin-bottom:6px">Técnicos</h2>${resumoTec || '<div class="vazio">Nenhum técnico cadastrado.</div>'}
+        ${semTec ? `<div class="lin"><span>Produtores sem técnico</span><span>${semTec}</span></div>` : ''}</section>
+      ${produtores.length ? produtores.map(c => cardCliente(c, true)).join('') : '<div class="card vazio">Nenhum produtor cadastrado ainda.</div>'}`;
+  } else {
+    corpo = S.clientes.length ? S.clientes.map(c => cardCliente(c, false)).join('')
+      : `<div class="card vazio">Nenhum cliente ainda. Peça para o produtor criar a conta no app e digitar o seu código <b>${esc(S.perfil.codigo || '')}</b> no perfil dele.</div>`;
+  }
   return `<header class="topo curto">
-      <div class="linha"><div class="marca">${APP_NOME}</div><button class="avatar" data-a="ir" data-v="perfil" aria-label="Meu perfil">${esc(iniciais(S.perfil.nome))}</button></div>
-      <div class="titulo">Meus clientes</div>
+      <div class="linha"><div class="marca">${APP_NOME}${S.admin ? ' · Administrador' : ''}</div><button class="avatar" data-a="ir" data-v="perfil" aria-label="Meu perfil">${esc(iniciais(S.perfil.nome))}</button></div>
+      <div class="titulo">${todos ? 'Todos os produtores' : 'Meus clientes'}</div>
       <div class="sub">Seu código para vincular clientes: <b style="color:#fff;letter-spacing:2px">${esc(S.perfil.codigo || '—')}</b></div>
+      ${S.admin ? `<div class="chips"><button class="chip ${todos ? '' : 'ativo'}" data-a="aba" data-v="meus">Meus clientes</button><button class="chip ${todos ? 'ativo' : ''}" data-a="aba" data-v="todos">Todos (${produtores.length})</button></div>` : ''}
     </header>
     <main class="sem-sobe" style="padding-bottom:30px">
-      ${S.clientes.length ? cards : `<div class="card vazio">Nenhum cliente ainda. Peça para o produtor criar a conta no app e digitar o seu código <b>${esc(S.perfil.codigo || '')}</b> no perfil dele.</div>`}
+      ${corpo}
       <button class="btn sec" data-a="recarregar">Atualizar lista</button>
     </main>`;
 }
@@ -509,7 +567,7 @@ const formularios = {
         Object.assign(atual, dados);
       } else {
         const donoId = ehTecnico() ? S.clienteId : S.user.uid;
-        const tecnicoId = ehTecnico() ? S.user.uid : (S.perfil.tecnicoId || null);
+        const tecnicoId = S.admin ? (clienteAtual()?.tecnicoId || null) : ehTecnico() ? S.user.uid : (S.perfil.tecnicoId || null);
         const novo = { ...dados, donoId, tecnicoId, criadoEm: serverTimestamp() };
         const ref = await addDoc(collection(db, 'plantios'), novo);
         S.plantios.unshift({ id: ref.id, ...novo });
@@ -570,6 +628,21 @@ const formularios = {
   },
 };
 
+async function atribuirTecnico(prodId, tecId) {
+  const tec = S.todos.find(u => u.id === tecId);
+  const dados = { tecnicoId: tecId || null, codigoVinculo: tec?.codigo || null };
+  await updateDoc(doc(db, 'users', prodId), dados);
+  const dele = S.plantios.filter(p => p.donoId === prodId);
+  if (dele.length) {
+    const b = writeBatch(db);
+    dele.forEach(p => { b.update(doc(db, 'plantios', p.id), { tecnicoId: dados.tecnicoId }); p.tecnicoId = dados.tecnicoId; });
+    await b.commit();
+  }
+  const u = S.todos.find(x => x.id === prodId);
+  if (u) Object.assign(u, dados);
+  S.clientes = S.todos.filter(x => x.tecnicoId === S.user.uid);
+}
+
 async function atualizarTecnicoDosPlantios(tecnicoId) {
   const meus = S.plantios.filter(p => p.donoId === S.user.uid);
   if (!meus.length) return;
@@ -591,6 +664,7 @@ const acoes = {
   novoPlantio: () => { S.selId = null; S.view = 'plantioForm'; render(); },
   editarPlantio: () => { S.view = 'plantioForm'; render(); },
   clientes: () => { S.clienteId = null; S.view = 'clientes'; render(); },
+  aba: el => { S.aba = el.dataset.v; render(); },
   abrirCliente: el => { S.clienteId = el.dataset.id; S.selId = plantiosVisiveis()[0]?.id || null; S.view = 'inicio'; render(); window.scrollTo(0, 0); },
   async recarregar() { await seguro(async () => { await carregarTudo(); render(); }, 'Atualizado'); },
   async feito(el) {
@@ -637,6 +711,21 @@ document.addEventListener('click', e => {
   if (!el || !acoes[el.dataset.a]) return;
   e.preventDefault();
   acoes[el.dataset.a](el);
+});
+document.addEventListener('change', e => {
+  const ck = e.target.closest('input[data-perm]');
+  if (ck && S.admin) {
+    const tecId = ck.dataset.perm;
+    const novo = { ...(S.perms[tecId] || PERM_PADRAO), [ck.dataset.k]: ck.checked };
+    seguro(async () => { await setDoc(doc(db, 'permissoes', tecId), novo); S.perms[tecId] = novo; }, 'Permissão salva');
+    return;
+  }
+  const sel = e.target.closest('select[data-atribuir]');
+  if (!sel || !S.admin) return;
+  const prod = S.todos.find(u => u.id === sel.dataset.atribuir);
+  const tecNome = sel.value ? nomeUsuario(sel.value) : 'nenhum técnico';
+  if (!confirm(`Passar ${prod?.nome || 'este produtor'} para ${tecNome}?`)) { render(); return; }
+  seguro(async () => { await atribuirTecnico(sel.dataset.atribuir, sel.value); render(); }, 'Técnico alterado');
 });
 document.addEventListener('submit', e => {
   const f = e.target.closest('form[data-f]');
