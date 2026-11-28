@@ -80,3 +80,20 @@ export function gerarCodigo(rand = Math.random) {
   for (let i = 0; i < 6; i++) s += abc[Math.floor(rand() * abc.length)];
   return s;
 }
+
+// Segunda-feira da semana (calendário) de uma data.
+export function segunda(iso) {
+  const d = parseISO(iso);
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return hojeISO(d);
+}
+
+const DIAS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+export function diaSemana(iso) { return DIAS[parseISO(iso).getDay()]; }
+
+// Agrupa itens por dia: [[dataISO, itens], ...], do dia mais recente para o mais antigo.
+export function porDia(lista, dataDe) {
+  const m = new Map();
+  lista.forEach(x => { const d = dataDe(x) || ''; if (!m.has(d)) m.set(d, []); m.get(d).push(x); });
+  return [...m.entries()].sort((a, b) => b[0].localeCompare(a[0]));
+}
