@@ -72,6 +72,40 @@ async function seguro(fn, okMsg) {
   catch (e) { console.error(e); toast(erroFirebase(e)); }
 }
 
+// ---------- sem internet ----------
+// As gravações vão primeiro para o celular (cache do Firestore) e sobem quando houver sinal.
+// Não esperamos o servidor responder: a tela atualiza na hora.
+let pendentes = 0;
+function gravar(promessa) {
+  pendentes++; atualizarAviso();
+  promessa
+    .catch(e => { console.error(e); toast(erroFirebase(e)); recarregarSilencioso(); })
+    .finally(() => { pendentes--; atualizarAviso(); });
+}
+async function recarregarSilencioso() {
+  try { await carregarTudo(); render(); } catch (e) { console.error(e); }
+}
+const aviso = document.createElement('div');
+aviso.id = 'aviso-rede'; aviso.setAttribute('role', 'status');
+document.body.appendChild(aviso);
+function atualizarAviso() {
+  const off = !navigator.onLine;
+  const txt = off
+    ? (pendentes ? `Sem internet · ${pendentes} lançamento${pendentes > 1 ? 's' : ''} para enviar` : 'Sem internet · o que você lançar fica salvo no celular')
+    : (pendentes ? `Enviando ${pendentes} lançamento${pendentes > 1 ? 's' : ''}…` : '');
+  aviso.textContent = txt;
+  aviso.className = txt ? (off ? 'on off' : 'on') : '';
+}
+window.addEventListener('online', atualizarAviso);
+window.addEventListener('offline', atualizarAviso);
+atualizarAviso();
+const precisaInternet = () => { if (navigator.onLine) return false; toast('Isso precisa de internet. Tente quando tiver sinal.'); return true; };
+
+if ('serviceWorker' in navigator) {
+  // Guarda o app no celular para abrir mesmo sem sinal.
+  navigator.serviceWorker.register('sw.js').catch(e => console.warn('sw', e));
+}
+
 const ehTecnico = () => S.perfil?.papel === 'tecnico';
 const plantiosVisiveis = () => ehTecnico() ? S.plantios.filter(p => p.donoId === S.clienteId) : S.plantios;
 const P = () => plantiosVisiveis().find(p => p.id === S.selId) || plantiosVisiveis()[0] || null;
@@ -572,7 +606,8 @@ const numero = v => (v === '' || v == null ? null : Number(v));
 
 async function salvarSub(col, dados) {
   const p = P();
-  const ref = await addDoc(collection(db, 'plantios', p.id, col), { ...dados, criadoPor: S.user.uid, criadoEm: serverTimestamp() });
+  const ref = doc(collection(db, 'plantios', p.id, col));
+  gravar(setDoc(ref, { ...dados, criadoPor: S.user.uid, criadoEm: serverTimestamp() }));
   if (!S.dados[p.id]) S.dados[p.id] = { plano: [], aplicacoes: [], gastos: [], colheitas: [] };
   S.dados[p.id][col].push({ id: ref.id, ...dados });
 }
@@ -582,7 +617,7 @@ async function salvarLancamento(col, dados) {
   const p = P();
   const e = emEdicao(col);
   if (e) {
-    await updateDoc(doc(db, 'plantios', p.id, col, e.id), dados);
+    gravar(updateDoc(doc(db, 'plantios', p.id, col, e.id), dados));
     Object.assign(e, dados);
     S.editando = null;
     return 'Alterações salvas';
@@ -636,13 +671,14 @@ const formularios = {
     const atual = S.view === 'plantioForm' ? P() : null;
     await seguro(async () => {
       if (atual) {
-        await updateDoc(doc(db, 'plantios', atual.id), dados);
+        gravar(updateDoc(doc(db, 'plantios', atual.id), dados));
         Object.assign(atual, dados);
       } else {
         const donoId = ehTecnico() ? S.clienteId : S.user.uid;
         const tecnicoId = S.admin ? (clienteAtual()?.tecnicoId || null) : ehTecnico() ? S.user.uid : (S.perfil.tecnicoId || null);
         const novo = { ...dados, donoId, tecnicoId, criadoEm: serverTimestamp() };
-        const ref = await addDoc(collection(db, 'plantios'), novo);
+        const ref = doc(collection(db, 'plantios'));
+        gravar(setDoc(ref, novo));
         S.plantios.unshift({ id: ref.id, ...novo });
         S.dados[ref.id] = { plano: [], aplicacoes: [], gastos: [], colheitas: [] };
         S.selId = ref.id;
@@ -686,6 +722,7 @@ const formularios = {
     });
   },
   async vincular(f) {
+    if (precisaInternet()) return;
     const codigo = dadosForm(f).codigo.trim().toUpperCase();
     await seguro(async () => {
       const snap = await getDoc(doc(db, 'codigos', codigo));
@@ -701,7 +738,7 @@ const formularios = {
   async nome(f) {
     const nome = dadosForm(f).nome.trim();
     await seguro(async () => {
-      await updateDoc(doc(db, 'users', S.user.uid), { nome });
+      gravar(updateDoc(doc(db, 'users', S.user.uid), { nome }));
       S.perfil.nome = nome; render();
     }, 'Nome salvo');
   },
@@ -751,7 +788,7 @@ const acoes = {
     if (!it) return;
     const feito = !it.feito;
     await seguro(async () => {
-      await updateDoc(doc(db, 'plantios', p.id, 'plano', it.id), { feito, feitoEm: feito ? hoje() : null });
+      gravar(updateDoc(doc(db, 'plantios', p.id, 'plano', it.id), { feito, feitoEm: feito ? hoje() : null }));
       it.feito = feito; it.feitoEm = feito ? hoje() : null; render();
     });
   },
@@ -760,7 +797,7 @@ const acoes = {
     if (!a) return;
     const feito = !aplicFeita(a);
     await seguro(async () => {
-      await updateDoc(doc(db, 'plantios', p.id, 'aplicacoes', a.id), { feito, feitoEm: feito ? hoje() : null });
+      gravar(updateDoc(doc(db, 'plantios', p.id, 'aplicacoes', a.id), { feito, feitoEm: feito ? hoje() : null }));
       a.feito = feito; a.feitoEm = feito ? hoje() : null; render();
     }, feito ? 'Aplicação marcada como feita' : 'Desmarcada');
   },
@@ -777,7 +814,7 @@ const acoes = {
     if (!confirm('Deletar este lançamento?')) { render(); return; }
     const p = P(); const col = el.dataset.col; const id = el.dataset.id;
     await seguro(async () => {
-      await deleteDoc(doc(db, 'plantios', p.id, col, id));
+      gravar(deleteDoc(doc(db, 'plantios', p.id, col, id)));
       S.dados[p.id][col] = D(p.id)[col].filter(x => x.id !== id);
       if (S.editando?.id === id) S.editando = null;
       render();
@@ -787,12 +824,13 @@ const acoes = {
     const p = P();
     if (!confirm(`Apagar o plantio ${p.cultura}? Os lançamentos dele deixam de aparecer.`)) return;
     await seguro(async () => {
-      await deleteDoc(doc(db, 'plantios', p.id));
+      gravar(deleteDoc(doc(db, 'plantios', p.id)));
       S.plantios = S.plantios.filter(x => x.id !== p.id);
       S.selId = plantiosVisiveis()[0]?.id || null; S.view = 'inicio'; render();
     }, 'Plantio apagado');
   },
   async desvincular() {
+    if (precisaInternet()) return;
     if (!confirm('Desvincular o técnico? Ele deixa de ver os seus plantios.')) return;
     await seguro(async () => {
       // Primeiro o perfil, depois os plantios: as regras conferem o técnico do perfil.
@@ -816,6 +854,7 @@ document.addEventListener('click', e => {
 document.addEventListener('change', e => {
   const ck = e.target.closest('input[data-perm]');
   if (ck && S.admin) {
+    if (precisaInternet()) { ck.checked = !ck.checked; return; }
     const tecId = ck.dataset.perm;
     const novo = { ...(S.perms[tecId] || PERM_PADRAO), [ck.dataset.k]: ck.checked };
     seguro(async () => { await setDoc(doc(db, 'permissoes', tecId), novo); S.perms[tecId] = novo; }, 'Permissão salva');
@@ -823,6 +862,7 @@ document.addEventListener('change', e => {
   }
   const sel = e.target.closest('select[data-atribuir]');
   if (!sel || !S.admin) return;
+  if (precisaInternet()) { render(); return; }
   const prod = S.todos.find(u => u.id === sel.dataset.atribuir);
   const tecNome = sel.value ? nomeUsuario(sel.value) : 'nenhum técnico';
   if (!confirm(`Passar ${prod?.nome || 'este produtor'} para ${tecNome}?`)) { render(); return; }
