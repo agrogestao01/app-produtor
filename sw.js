@@ -1,6 +1,6 @@
 // Service worker do Agro Gestão: guarda o app no celular para abrir sem internet.
 // Os dados (plantios, lançamentos) ficam no cache do próprio Firestore, não aqui.
-const CACHE = 'agro-gestao-v3';
+const CACHE = 'agro-gestao-v4';
 const APP = ['./', 'index.html', 'styles.css', 'manifest.json', 'icone.svg', 'js/app.js', 'js/calc.js', 'js/firebase-config.js', 'js/programas.js'];
 const SDK = ['app', 'auth', 'firestore'].map(n => `https://www.gstatic.com/firebasejs/10.12.2/firebase-${n}.js`);
 
@@ -23,7 +23,8 @@ self.addEventListener('activate', e => {
 // Arquivos do app: tenta a internet primeiro (para pegar atualizações) e, se não vier em 4 s, usa o guardado.
 async function internetPrimeiro(req) {
   const c = await caches.open(CACHE);
-  const daRede = fetch(req).then(r => { if (r.ok) c.put(req, r.clone()); return r; });
+  // cache: 'no-cache' pergunta ao servidor se mudou (o GitHub guarda as páginas por 10 min no navegador).
+  const daRede = fetch(req, { cache: 'no-cache' }).then(r => { if (r.ok) c.put(req, r.clone()); return r; });
   const limite = new Promise((_, nao) => setTimeout(() => nao(new Error('lento')), 4000));
   try {
     return await Promise.race([daRede, limite]);
