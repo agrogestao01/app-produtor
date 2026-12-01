@@ -41,16 +41,20 @@ const div = (a, b) => (b > 0 ? a / b : null);
 export function resumo(plantio, gastos = [], colheitas = []) {
   const custo = gastos.reduce((s, g) => s + n(g.valor), 0);
   const caixas = colheitas.reduce((s, c) => s + n(c.caixas), 0);
-  const receita = colheitas.reduce((s, c) => s + n(c.caixas) * n(c.preco), 0);
+  // Caixa sem preço: o produtor vendeu e ainda não sabe quanto recebe.
+  const comPreco = colheitas.filter(c => n(c.preco) > 0);
+  const caixasComPreco = comPreco.reduce((s, c) => s + n(c.caixas), 0);
+  const receita = comPreco.reduce((s, c) => s + n(c.caixas) * n(c.preco), 0);
   const pes = n(plantio?.qtd);
   const lucro = receita - custo;
   return {
     custo, caixas, receita, lucro, pes,
+    caixasSemPreco: caixas - caixasComPreco,
     cxMil: div(caixas * 1000, pes),
-    precoMedio: div(receita, caixas),
+    precoMedio: div(receita, caixasComPreco),
     custoPe: div(custo, pes),
     custoCx: div(custo, caixas),
-    lucroCx: div(lucro, caixas),
+    lucroCx: div(lucro, caixasComPreco),
     pctGasto: receita > 0 ? Math.min(100, (custo / receita) * 100) : null,
   };
 }

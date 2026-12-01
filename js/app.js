@@ -313,6 +313,7 @@ function viewInicio(p) {
   <section class="card tabela">
     <div class="card-topo"><h2>${fin ? 'Indicadores' : 'Plantio'}</h2><button class="link" data-a="editarPlantio">Editar plantio</button></div>
     ${fin ? `<div class="lin"><span>Caixas colhidas</span><span>${num(r.caixas)}</span></div>
+    ${r.caixasSemPreco ? `<div class="lin"><span>Caixas sem preço</span><span class="vermelho">${num(r.caixasSemPreco)}</span></div>` : ''}
     <div class="lin"><span>Caixas por mil pés</span><span>${num(r.cxMil, 1)}</span></div>
     <div class="lin"><span>Preço médio da caixa</span><span>${brl(r.precoMedio)}</span></div>
     <div class="lin"><span>Custo por caixa</span><span>${brl(r.custoCx)}</span></div>
@@ -649,14 +650,18 @@ function viewColheita(p) {
     <div class="campos">
       <label>Data<input name="data" type="date" value="${val(e, 'data', hoje())}" required></label>
       <label>Caixas<input name="caixas" type="number" step="any" min="0" required value="${val(e, 'caixas')}"></label>
-      <label class="cheio">Preço da caixa (R$)<input name="preco" type="number" step="0.01" min="0" required value="${val(e, 'preco')}"></label>
+      <label class="cheio">Preço da caixa (R$)<input name="preco" type="number" step="0.01" min="0" placeholder="Preço a definir" value="${val(e, 'preco')}"></label>
     </div>
+
     ${botoesForm(e, 'Lançar colheita')}
   </form>
-  ${lista.length ? `<section class="card"><div class="total" style="border:0;margin:0;padding:0"><span>${num(r.caixas)} caixas · média ${brl(r.precoMedio)}</span><span>${brl(r.receita)}</span></div></section>
+  ${lista.length ? `<section class="card"><div class="total" style="border:0;margin:0;padding:0"><span>${num(r.caixas)} caixas${r.precoMedio != null ? ' · média ' + brl(r.precoMedio) : ''}</span><span>${brl(r.receita)}</span></div>
+    ${r.caixasSemPreco ? `<div class="alerta" style="margin-top:8px">${num(r.caixasSemPreco)} caixa${r.caixasSemPreco === 1 ? '' : 's'} ainda sem preço. O total e o lucro contam só as que têm preço.</div>` : ''}</section>
   ${C.porDia(lista, c => c.data).map(([dia, itens]) => `<section class="card">
-    <div class="card-topo" style="margin-bottom:2px"><h2>${tituloDia(dia)}</h2><span class="num">${brl(itens.reduce((s, c) => s + c.caixas * c.preco, 0))}</span></div>
-    ${itens.map(c => `<div class="item"><div class="txt"><b>${num(c.caixas)} caixas</b><small>${brl(Number(c.preco))} a caixa</small></div><div class="num">${brl(c.caixas * c.preco)}</div>${opcoes('colheitas', c.id)}</div>`).join('')}
+    <div class="card-topo" style="margin-bottom:2px"><h2>${tituloDia(dia)}</h2><span class="num">${brl(itens.reduce((s, c) => s + (Number(c.preco) > 0 ? c.caixas * c.preco : 0), 0))}</span></div>
+    ${itens.map(c => Number(c.preco) > 0
+      ? `<div class="item"><div class="txt"><b>${num(c.caixas)} caixas</b><small>${brl(Number(c.preco))} a caixa</small></div><div class="num">${brl(c.caixas * c.preco)}</div>${opcoes('colheitas', c.id)}</div>`
+      : `<div class="item"><div class="txt"><b>${num(c.caixas)} caixas</b><small><span class="tag t-trato">Preço a definir</span></small></div><button class="btn sec" style="width:auto;min-height:40px;padding:8px 12px" data-a="editar" data-col="colheitas" data-id="${esc(c.id)}">Pôr preço</button>${opcoes('colheitas', c.id)}</div>`).join('')}
   </section>`).join('')}` : '<section class="card"><div class="vazio">Nenhuma colheita lançada.</div></section>'}`;
 }
 
@@ -981,7 +986,8 @@ const formularios = {
   async colheita(f) {
     const v = dadosForm(f);
     await seguro(async () => {
-      toast(await salvarLancamento('colheitas', { data: v.data, caixas: Number(v.caixas), preco: Number(v.preco) }) || 'Colheita lançada');
+      const preco = v.preco === '' ? null : Number(v.preco);
+      toast(await salvarLancamento('colheitas', { data: v.data, caixas: Number(v.caixas), preco }) || (preco == null ? 'Colheita lançada sem preço' : 'Colheita lançada'));
       render();
     });
   },
