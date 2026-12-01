@@ -1,6 +1,6 @@
 // Service worker do Agro Gestão: guarda o app no celular para abrir sem internet.
 // Os dados (plantios, lançamentos) ficam no cache do próprio Firestore, não aqui.
-const CACHE = 'agro-gestao-v2';
+const CACHE = 'agro-gestao-v3';
 const APP = ['./', 'index.html', 'styles.css', 'manifest.json', 'icone.svg', 'js/app.js', 'js/calc.js', 'js/firebase-config.js', 'js/programas.js'];
 const SDK = ['app', 'auth', 'firestore'].map(n => `https://www.gstatic.com/firebasejs/10.12.2/firebase-${n}.js`);
 
