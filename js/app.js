@@ -29,7 +29,7 @@ const S = {
   carregando: true, user: null, perfil: null,
   modoLogin: 'entrar', papelNovo: 'produtor', registrando: false,
   plantios: [], clientes: [], dados: {}, admin: false, todos: [], aba: 'meus',
-  perm: { adubacao: true, aplicacoes: true, financeiro: false }, perms: {},
+  perm: { adubacao: true, aplicacoes: true, financeiro: false, fotos: true }, perms: {}, fotos: {},
   menu: null, editando: null, trocarPrograma: false, previa: null, verFuturo: false, verPassado: false, avulsa: false, ajustar: false,
   selId: null, clienteId: null, view: 'inicio',
 };
@@ -111,10 +111,10 @@ const ehTecnico = () => S.perfil?.papel === 'tecnico';
 const plantiosVisiveis = () => ehTecnico() ? S.plantios.filter(p => p.donoId === S.clienteId) : S.plantios;
 const P = () => plantiosVisiveis().find(p => p.id === S.selId) || plantiosVisiveis()[0] || null;
 const D = pid => S.dados[pid] || { plano: [], aplicacoes: [], gastos: [], colheitas: [] };
-const PERM_PADRAO = { adubacao: true, aplicacoes: true, financeiro: false };
+const PERM_PADRAO = { adubacao: true, aplicacoes: true, financeiro: false, fotos: true };
 // O que o usuário pode ver neste plantio. Técnico depende das permissões dadas pelo administrador.
 const pode = (chave, p = P()) => S.admin || !ehTecnico() || (p && p.donoId === S.user.uid) ? true : !!S.perm[chave];
-const ABA_PERM = { adubacao: 'adubacao', aplicacoes: 'aplicacoes', gastos: 'financeiro', colheita: 'financeiro' };
+const ABA_PERM = { adubacao: 'adubacao', aplicacoes: 'aplicacoes', gastos: 'financeiro', colheita: 'financeiro', fotos: 'fotos' };
 const podeMontarPlano = p => !!p && (S.admin || (p.tecnicoId === S.user.uid && pode('adubacao', p)) || (p.donoId === S.user.uid && !p.tecnicoId));
 const clienteAtual = () => S.clientes.find(c => c.id === S.clienteId) || S.todos.find(c => c.id === S.clienteId);
 const tecnicos = () => S.todos.filter(u => u.papel === 'tecnico');
@@ -191,6 +191,8 @@ const ic = {
   gastos: '<path d="M4 6h16v12H4zM4 10h16"/>',
   colheita: '<path d="M4 9h16l-2 10H6zM8 9V6h8v3"/>',
   check: '<path d="M5 12l5 5L20 7"/>',
+  fotos: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
+  nota: '<path d="M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5"/>',
 };
 const svg = (k, w = 2) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ic[k]}</svg>`;
 
@@ -246,7 +248,7 @@ function topo({ voltar = '', titulo = '', sub = '', chips = true, curto = false 
 }
 
 function nav() {
-  const abas = [['inicio', 'Início'], ['adubacao', 'Adubação'], ['aplicacoes', 'Aplicações'], ['gastos', 'Gastos'], ['colheita', 'Colheita']]
+  const abas = [['inicio', 'Início'], ['adubacao', 'Adubação'], ['aplicacoes', 'Aplicações'], ['gastos', 'Gastos'], ['colheita', 'Colheita'], ['fotos', 'Fotos']]
     .filter(([k]) => !ABA_PERM[k] || pode(ABA_PERM[k]));
   return `<nav class="nav">${abas.map(([k, l]) => `<button class="${S.view === k ? 'ativo' : ''}" data-a="ir" data-v="${k}">${svg(k)}<span>${l}</span></button>`).join('')}</nav>`;
 }
@@ -263,7 +265,7 @@ function telaPlantio() {
   const meta = `${num(p.area)} m² · ${num(p.qtd)} pés · ${C.dias(p.data)} dias · semana ${C.semana(p.data)}`;
   const titulo = `${esc(p.cultura)}${p.variedade ? ' · ' + esc(p.variedade) : ''}`;
   const corpo = {
-    inicio: viewInicio, adubacao: viewAdubacao, aplicacoes: viewAplicacoes, gastos: viewGastos, colheita: viewColheita,
+    inicio: viewInicio, adubacao: viewAdubacao, aplicacoes: viewAplicacoes, gastos: viewGastos, colheita: viewColheita, fotos: viewFotos,
   }[S.view] || viewInicio;
   return topo({ voltar, titulo, sub: meta }) + `<main>${corpo(p)}</main>` + nav();
 }
@@ -537,23 +539,103 @@ function viewGastos(p) {
   const lista = D(p.id).gastos;
   const total = lista.reduce((s, g) => s + Number(g.valor || 0), 0);
   const e = emEdicao('gastos');
-  const cat = e?.cat || CATS[0];
+  const cat = e?.cat || '';
   return `
   <form class="${classeForm(e)}" data-f="gasto">
     <h2 style="margin-bottom:10px">${e ? 'Editar gasto' : 'Lançar gasto'}</h2>
     <div class="campos">
       <label>Data<input name="data" type="date" value="${val(e, 'data', hoje())}" required></label>
-      <label>Tipo<select name="cat">${CATS.map(c => `<option ${c === cat ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
+      <label>Tipo<input name="cat" list="cats" required placeholder="Escolha ou escreva" value="${esc(cat)}" autocomplete="off"></label>
       <label>Descrição<input name="desc" placeholder="Ex.: 2 diárias" value="${val(e, 'desc')}"></label>
       <label>Valor (R$)<input name="valor" type="number" step="0.01" min="0" required value="${val(e, 'valor')}"></label>
+      <label class="cheio">Foto da nota (opcional)<input name="nota" type="file" accept="image/*" class="arquivo"></label>
+      ${e?.notaId ? `<div class="cheio linha-nota"><button type="button" class="link" data-a="verNota" data-id="${esc(e.notaId)}">${svg('nota')} Ver a nota anexada</button>
+        <label style="display:flex;gap:6px;align-items:center;color:var(--ink);font-size:14px"><input type="checkbox" name="tirarNota" style="width:20px;height:20px;min-height:20px">Tirar a nota</label></div>` : ''}
     </div>
+    <datalist id="cats">${[...new Set([...CATS, ...lista.map(g => g.cat).filter(Boolean)])].map(c => `<option value="${esc(c)}">`).join('')}</datalist>
     ${botoesForm(e, 'Lançar gasto')}
   </form>
   ${lista.length ? `<section class="card"><div class="total" style="border:0;margin:0;padding:0"><span>Total de gastos do plantio</span><span>${brl(total)}</span></div></section>
   ${C.porDia(lista, g => g.data).map(([dia, itens]) => `<section class="card">
     <div class="card-topo" style="margin-bottom:2px"><h2>${tituloDia(dia)}</h2><span class="num">${brl(itens.reduce((s, g) => s + Number(g.valor || 0), 0))}</span></div>
-    ${itens.map(g => `<div class="item"><div class="txt"><b>${esc(g.desc || g.cat)}</b><small>${esc(g.cat)}</small></div><div class="num">${brl(Number(g.valor))}</div>${opcoes('gastos', g.id)}</div>`).join('')}
+    ${itens.map(g => `<div class="item"><div class="txt"><b>${esc(g.desc || g.cat)}</b><small>${esc(g.cat)}</small>
+      ${g.notaId ? `<button class="link" data-a="verNota" data-id="${esc(g.notaId)}" style="display:inline-flex;gap:4px;align-items:center">${svg('nota')} Ver nota</button>` : ''}</div>
+      <div class="num">${brl(Number(g.valor))}</div>${opcoes('gastos', g.id)}</div>`).join('')}
   </section>`).join('')}` : '<section class="card"><div class="vazio">Nenhum gasto lançado.</div></section>'}`;
+}
+
+// ----- fotos (acompanhamento) -----
+function viewFotos(p) {
+  const fotos = S.fotos[p.id];
+  if (!fotos) { carregarFotos(p.id); return '<section class="card"><div class="vazio">Carregando as fotos…</div></section>'; }
+  return `
+  <form class="card" data-f="foto">
+    <h2 style="margin-bottom:6px">Fotos do acompanhamento</h2>
+    <p class="rot" style="margin:0 0 10px">Registre como a lavoura está: pegamento, floração, pragas, manchas, frutos…</p>
+    <div class="campos">
+      <label>Data<input name="data" type="date" value="${hoje()}" required></label>
+      <label>Legenda<input name="legenda" placeholder="Ex.: início da floração"></label>
+      <label class="cheio">Fotos<input name="arquivos" type="file" accept="image/*" multiple required class="arquivo"></label>
+    </div>
+    <div class="acoes"><button class="btn" type="submit">Salvar fotos</button></div>
+  </form>
+  ${fotos.length ? C.porDia(fotos, f => f.data).map(([dia, lista]) => `<section class="card">
+    <h2>${tituloDia(dia)} <span class="rot">· semana ${C.semanaPrograma(p.data, C.parseISO(dia))}</span></h2>
+    <div class="galeria">${lista.map(f => `<button class="miniatura" data-a="verFoto" data-id="${esc(f.id)}" aria-label="Abrir foto${f.legenda ? ': ' + esc(f.legenda) : ''}">
+      <img src="${esc(f.thumb)}" alt="" loading="lazy">${f.legenda ? `<span>${esc(f.legenda)}</span>` : ''}</button>`).join('')}</div>
+  </section>`).join('') : '<section class="card"><div class="vazio">Nenhuma foto ainda.</div></section>'}`;
+}
+
+async function carregarFotos(pid) {
+  try {
+    const r = await getDocs(collection(db, 'plantios', pid, 'fotos'));
+    S.fotos[pid] = r.docs.map(x => ({ id: x.id, ...x.data() }));
+  } catch (e) { console.error(e); S.fotos[pid] = []; toast(erroFirebase(e)); }
+  if (P()?.id === pid && S.view === 'fotos') render();
+}
+
+// Reduz a foto (o Firestore aceita até 1 MB por documento).
+async function comprimir(arquivo, maxLado, qualidade, limite) {
+  let fonte;
+  try { fonte = await createImageBitmap(arquivo, { imageOrientation: 'from-image' }); }
+  catch (e) {
+    fonte = await new Promise((ok, erro) => { const i = new Image(); i.onload = () => ok(i); i.onerror = erro; i.src = URL.createObjectURL(arquivo); });
+  }
+  const w0 = fonte.width, h0 = fonte.height;
+  let lado = maxLado, q = qualidade, url = '';
+  for (let k = 0; k < 6; k++) {
+    const f = Math.min(1, lado / Math.max(w0, h0));
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(w0 * f); cv.height = Math.round(h0 * f);
+    cv.getContext('2d').drawImage(fonte, 0, 0, cv.width, cv.height);
+    url = cv.toDataURL('image/jpeg', q);
+    if (url.length <= limite) return url;
+    q = Math.max(0.4, q - 0.1); lado = Math.round(lado * 0.8);
+  }
+  return url;
+}
+const fotoGrande = a => comprimir(a, 1400, 0.72, 850000);
+const fotoPequena = a => comprimir(a, 360, 0.6, 60000);
+
+// Visor de foto em tela cheia (carrega a imagem grande só quando abre).
+function abrirVisor(col, id, titulo, apagar) {
+  const v = document.createElement('div');
+  v.className = 'visor'; v.setAttribute('role', 'dialog'); v.setAttribute('aria-label', titulo || 'Foto');
+  v.innerHTML = `<div class="visor-topo"><span></span><button class="btn sec" data-fechar>Fechar</button></div>
+    <div class="visor-img"><div class="vazio" style="color:#fff">Carregando…</div></div>
+    ${apagar ? '<button class="btn perigo" data-apagar style="margin-top:12px">Deletar foto</button>' : ''}`;
+  v.querySelector('.visor-topo span').textContent = titulo || '';
+  document.body.appendChild(v);
+  const fechar = () => v.remove();
+  v.querySelector('[data-fechar]').onclick = fechar;
+  v.addEventListener('click', e => { if (e.target === v) fechar(); });
+  if (apagar) v.querySelector('[data-apagar]').onclick = async () => { if (confirm('Deletar esta foto?')) { fechar(); await apagar(); } };
+  getDoc(doc(db, 'plantios', P().id, col, id)).then(s => {
+    const box = v.querySelector('.visor-img');
+    if (!s.exists()) { box.innerHTML = '<div class="vazio" style="color:#fff">Foto não encontrada (pode estar esperando internet para enviar).</div>'; return; }
+    const img = document.createElement('img'); img.src = s.data().img; img.alt = titulo || 'Foto';
+    box.replaceChildren(img);
+  }).catch(e => { console.error(e); v.querySelector('.visor-img').innerHTML = '<div class="vazio" style="color:#fff">Não deu para abrir a foto. Precisa de internet na primeira vez.</div>'; });
 }
 
 // ----- colheita -----
@@ -641,7 +723,7 @@ function telaClientes() {
       const pm = S.perms[t.id] || PERM_PADRAO;
       const ck = (k, l) => `<label style="display:inline-flex;align-items:center;gap:6px;color:var(--ink);font-size:13px"><input type="checkbox" data-perm="${esc(t.id)}" data-k="${k}" ${pm[k] ? 'checked' : ''} ${t.id === S.user.uid ? 'disabled' : ''} style="width:20px;min-height:20px;height:20px">${l}</label>`;
       return `<div class="lin" style="flex-wrap:wrap"><span>${esc(t.nome || t.email)}${t.id === S.user.uid ? ' (você)' : ''} · código ${esc(t.codigo || '—')}</span><span>${(n => n + (n === 1 ? ' produtor' : ' produtores'))(produtores.filter(p => p.tecnicoId === t.id).length)}</span>
-        ${t.id === S.user.uid ? '' : `<div style="flex-basis:100%;display:flex;gap:14px;flex-wrap:wrap;padding-top:6px"><span class="rot" style="align-self:center">Pode ver:</span>${ck('adubacao', 'Adubação')}${ck('aplicacoes', 'Aplicações')}${ck('financeiro', 'Financeiro')}</div>`}</div>`;
+        ${t.id === S.user.uid ? '' : `<div style="flex-basis:100%;display:flex;gap:14px;flex-wrap:wrap;padding-top:6px"><span class="rot" style="align-self:center">Pode ver:</span>${ck('adubacao', 'Adubação')}${ck('aplicacoes', 'Aplicações')}${ck('financeiro', 'Financeiro')}${ck('fotos', 'Fotos')}</div>`}</div>`;
     }).join('');
     const semTec = produtores.filter(p => !p.tecnicoId).length;
     corpo = `<section class="card tabela"><h2 style="margin-bottom:6px">Técnicos</h2>${resumoTec || '<div class="vazio">Nenhum técnico cadastrado.</div>'}
@@ -856,10 +938,45 @@ const formularios = {
   },
   async gasto(f) {
     const v = dadosForm(f);
+    const p = P();
+    const arquivo = f.elements.nota.files[0];
+    const e = emEdicao('gastos');
+    const btn = f.querySelector('button[type=submit]');
     await seguro(async () => {
-      toast(await salvarLancamento('gastos', { data: v.data, cat: v.cat, desc: v.desc.trim(), valor: Number(v.valor) }) || 'Gasto lançado');
+      const dados = { data: v.data, cat: v.cat.trim(), desc: v.desc.trim(), valor: Number(v.valor) };
+      const tirar = f.elements.tirarNota?.checked;
+      if (arquivo) {
+        btn.disabled = true; btn.textContent = 'Preparando a foto…';
+        const img = await fotoGrande(arquivo);
+        const ref = doc(collection(db, 'plantios', p.id, 'notasImg'));
+        gravar(setDoc(ref, { img, criadoPor: S.user.uid, criadoEm: serverTimestamp() }));
+        dados.notaId = ref.id;
+      } else if (tirar) dados.notaId = null;
+      if (e?.notaId && (arquivo || tirar)) gravar(deleteDoc(doc(db, 'plantios', p.id, 'notasImg', e.notaId)));
+      toast(await salvarLancamento('gastos', dados) || 'Gasto lançado');
       render();
     });
+    btn.disabled = false;
+  },
+  async foto(f) {
+    const v = dadosForm(f);
+    const p = P();
+    const arquivos = [...f.elements.arquivos.files];
+    if (!arquivos.length) return;
+    const btn = f.querySelector('button[type=submit]');
+    await seguro(async () => {
+      let n = 0;
+      for (const a of arquivos) {
+        btn.disabled = true; btn.textContent = `Preparando ${++n} de ${arquivos.length}…`;
+        const [img, thumb] = await Promise.all([fotoGrande(a), fotoPequena(a)]);
+        const ref = doc(collection(db, 'plantios', p.id, 'fotos'));
+        const dados = { data: v.data, legenda: v.legenda.trim(), thumb, criadoPor: S.user.uid, autor: S.perfil.nome || '', criadoEm: serverTimestamp() };
+        gravar(setDoc(ref, dados));
+        gravar(setDoc(doc(db, 'plantios', p.id, 'fotosImg', ref.id), { img, criadoPor: S.user.uid }));
+        (S.fotos[p.id] ||= []).push({ id: ref.id, ...dados });
+      }
+      render();
+    }, arquivos.length > 1 ? `${arquivos.length} fotos salvas` : 'Foto salva');
   },
   async colheita(f) {
     const v = dadosForm(f);
@@ -984,10 +1101,23 @@ const acoes = {
       toast(`Ajuste aplicado em ${n} dia${n === 1 ? '' : 's'}`);
     });
   },
+  verNota: el => abrirVisor('notasImg', el.dataset.id, 'Nota do gasto'),
+  verFoto: el => {
+    const p = P(); const f = (S.fotos[p.id] || []).find(x => x.id === el.dataset.id);
+    if (!f) return;
+    const podeApagar = f.criadoPor === S.user.uid || p.donoId === S.user.uid || S.admin;
+    abrirVisor('fotosImg', f.id, [tituloDia(f.data), f.legenda, f.autor && 'por ' + f.autor].filter(Boolean).join(' · '), podeApagar ? async () => {
+      gravar(deleteDoc(doc(db, 'plantios', p.id, 'fotos', f.id)));
+      gravar(deleteDoc(doc(db, 'plantios', p.id, 'fotosImg', f.id)));
+      S.fotos[p.id] = S.fotos[p.id].filter(x => x.id !== f.id); render(); toast('Foto deletada');
+    } : null);
+  },
   async apagar(el) {
     S.menu = null;
     if (!confirm('Deletar este lançamento?')) { render(); return; }
     const p = P(); const col = el.dataset.col; const id = el.dataset.id;
+    const item = D(p.id)[col].find(x => x.id === id);
+    if (col === 'gastos' && item?.notaId) gravar(deleteDoc(doc(db, 'plantios', p.id, 'notasImg', item.notaId)));
     await seguro(async () => {
       gravar(deleteDoc(doc(db, 'plantios', p.id, col, id)));
       S.dados[p.id][col] = D(p.id)[col].filter(x => x.id !== id);
