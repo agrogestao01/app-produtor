@@ -661,7 +661,7 @@ function viewColheita(p) {
     <div class="card-topo" style="margin-bottom:2px"><h2>${tituloDia(dia)}</h2><span class="num">${brl(itens.reduce((s, c) => s + (Number(c.preco) > 0 ? c.caixas * c.preco : 0), 0))}</span></div>
     ${itens.map(c => Number(c.preco) > 0
       ? `<div class="item"><div class="txt"><b>${num(c.caixas)} caixas</b><small>${brl(Number(c.preco))} a caixa</small></div><div class="num">${brl(c.caixas * c.preco)}</div>${opcoes('colheitas', c.id)}</div>`
-      : `<div class="item"><div class="txt"><b>${num(c.caixas)} caixas</b><small><span class="tag t-trato">Preço a definir</span></small></div><button class="btn sec" style="width:auto;min-height:40px;padding:8px 12px" data-a="editar" data-col="colheitas" data-id="${esc(c.id)}">Pôr preço</button>${opcoes('colheitas', c.id)}</div>`).join('')}
+      : `<div class="item"><div class="txt"><b>${num(c.caixas)} caixas</b><small><span class="tag t-trato">Preço a definir</span></small></div><button class="btn sec" style="width:auto;min-height:40px;padding:8px 12px" data-a="editar" data-col="colheitas" data-id="${esc(c.id)}" data-foco="preco">Pôr preço</button>${opcoes('colheitas', c.id)}</div>`).join('')}
   </section>`).join('')}` : '<section class="card"><div class="vazio">Nenhuma colheita lançada.</div></section>'}`;
 }
 
@@ -1076,7 +1076,12 @@ const acoes = {
     const vistas = { plano: 'adubacao', aplicacoes: 'aplicacoes', gastos: 'gastos', colheitas: 'colheita' };
     S.menu = null; S.editando = { col: el.dataset.col, id: el.dataset.id }; S.view = vistas[el.dataset.col];
     render(); window.scrollTo(0, 0);
-    document.querySelector('form.editando input, form.editando textarea')?.focus({ preventScroll: true });
+    // Só põe o cursor num campo quando o botão pede (ex.: "Pôr preço" vai direto no preço).
+    // Abrir focado na data fazia o calendário abrir sozinho no celular.
+    if (el.dataset.foco) {
+      const campo = document.querySelector(`form.editando [name="${el.dataset.foco}"]`);
+      if (campo) { campo.focus({ preventScroll: true }); campo.scrollIntoView({ block: 'center' }); }
+    }
   },
   cancelarEdicao: () => { S.editando = null; render(); },
   addLinha: el => { el.previousElementSibling.insertAdjacentHTML('beforeend', linhaProduto()); el.previousElementSibling.lastElementChild.querySelector('input').focus(); },
